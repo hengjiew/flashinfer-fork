@@ -109,13 +109,15 @@ A new backend is validated against the same reference: `tests/experimental/qwen_
 
 ## The FROST backend
 
-`backends/frost/`: CuTe DSL kernels written for SM100 (cc 10.0) at one geometry, Qwen3.8-27B at TP 1 (`d_model` 5120,
-48 V heads, 16 K heads, head dims 128, conv kernel 4). `gdn.py` (`FrostGdnConsumer`, decode: one launch, a cluster of 2
-CTAs per V head at one row, 1 from two rows on) and `gdn_verify.py` (`FrostGdnVerify`, verify: the fused speculative
-conv, the per-token state layout, no programmatic dependent launch) are ported byte-identical in code from the serving
-branch they were validated in (only headers, docstrings and comments changed); `admission.py` is the lightweight gate
-and `runner.py` binds a plan's inputs to the two wrappers (whose compiled kernels are shared by every plan that compiles
-the same code).
+`backends/frost/`: CuTe DSL kernels written for SM100 (cc 10.0) at 16 K heads, head dims 128 and conv kernel 4.
+`gdn.py` (`FrostGdnConsumer`, decode: one launch, a cluster of CTAs per V head) takes the V-head count and `d_model` as
+compile-time parameters and serves Qwen3.8-27B (`d_model` 5120, 48 V heads: 2 CTAs per V head at one row, 1 from two
+rows on) and Qwen3.6-35B-A3B (`d_model` 2048, 32 V heads: 4 CTAs per V head at one or two rows, 1 from four rows on) at
+TP 1. `gdn_verify.py` (`FrostGdnVerify`, verify: the fused speculative
+conv, the per-token state layout, no programmatic dependent launch) serves Qwen3.8-27B only. Both are ported from the
+serving branch they were validated in; the one code change is that `gdn.py` computes its former Qwen3.8-27B literals
+from those two parameters. `admission.py` is the lightweight gate and `runner.py` binds a plan's inputs to the two
+wrappers (whose compiled kernels are shared by every plan that compiles the same code).
 
 Served: decode at up to 65535 rows (one grid row per request, CUDA's grid Y limit); verify at `2 <= T <= 10` tokens per request for one request and `2 <= T <= 8` from
 two requests on, up to 4 requests (the fused conv's envelope; a grid within one wave would admit more, which no current
@@ -129,8 +131,9 @@ ring depth) follow the device's SM count and were tuned on a 148-SM B200.
 - `test_support.py` (CPU): geometry form checks, typed declines of the probe (which never raises), the FROST
   step-shape envelope, typed plan-time errors, the registry and plan cache with a fake backend, operand checks, and
   that importing the API and probing load no kernel.
-- `test_frost_decode.py`: rows 1, 2, 3, 4, 8, 16, 64 (the last row a padding row from two rows on); FP32 `dt_bias` /
-  norm weight with a dim-first conv pool; a CUDA-graph replay bitwise equal to the eager run.
+- `test_frost_decode.py`: the 27B and 35B-A3B geometries x rows 1, 2, 3, 4, 8, 16, 64 (the last row a padding row
+  from two rows on); at both geometries, FP32 `dt_bias` / norm weight with a dim-first conv pool, and a CUDA-graph
+  replay bitwise equal to the eager run.
 - `test_frost_verify.py`: requests 1, 2, 4 x T 4, 6 (the last request a padding request from two on, random accepted
   counts), each under the device's launch policy and the 148-SM policy; a CUDA-graph replay; the typed decline of a conv
   pool the fused conv cannot read.

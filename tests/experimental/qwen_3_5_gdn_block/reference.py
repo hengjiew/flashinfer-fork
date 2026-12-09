@@ -32,6 +32,7 @@ QWEN38_27B = dict(
     head_v_dim=128,
     conv_kernel=4,
 )
+QWEN36_35B_A3B = dict(QWEN38_27B, d_model=2048, num_v_heads=32)
 _AMBIGUOUS_REL = 2.0**-16
 _FP8_MAX = 448.0
 

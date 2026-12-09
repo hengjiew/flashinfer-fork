@@ -1,6 +1,7 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU (SM100): the FROST decode form against the pure-torch reference of the whole fused chain.
+"""GPU (SM100): the FROST decode form against the pure-torch reference of the whole fused chain, at the Qwen3.8-27B
+(48 V heads) and Qwen3.6-35B-A3B (32 V heads) geometries.
 
 Tolerances are the ones the kernels were validated with against the unfused op chain: FP8 bytes agree on more than
 99.9% of the live outputs, the BF16 normed value within 2^-6 relative + 1e-3 (two BF16 roundings after FP32 sums in
@@ -18,6 +19,7 @@ from flashinfer.qwen_3_5_gdn_block import (
     qwen_3_5_gdn_block_decode,
 )
 from tests.experimental.qwen_3_5_gdn_block.reference import (
+    QWEN36_35B_A3B,
     QWEN38_27B,
     make_case,
     quant_fp8,
@@ -25,7 +27,7 @@ from tests.experimental.qwen_3_5_gdn_block.reference import (
     same_bytes,
 )
 
-GEOMETRY = Qwen35GdnGeometry(**QWEN38_27B)
+GEOMETRIES = {"27b": QWEN38_27B, "35b": QWEN36_35B_A3B}
 ROWS = [1, 2, 3, 4, 8, 16, 64]
 
 
@@ -46,8 +48,8 @@ def _tensors(case, ssm, conv):
     )
 
 
-def _outputs(rows, device):
-    hv, dv = GEOMETRY.num_v_heads, GEOMETRY.head_v_dim
+def _outputs(g, rows, device):
+    hv, dv = g["num_v_heads"], g["head_v_dim"]
     return (
         torch.empty(rows, hv, dv, dtype=torch.float8_e4m3fn, device=device),
         torch.empty(rows, hv, dv, dtype=torch.bfloat16, device=device),
@@ -73,20 +75,27 @@ def _check(case, q, out, ssm, conv):
 
 
 @pytest.mark.parametrize("rows", ROWS)
-def test_decode_matches_reference(frost_device, rows):
-    case = make_case(rows, 1, seed=rows, device=frost_device, form="decode")
+@pytest.mark.parametrize("model", list(GEOMETRIES))
+def test_decode_matches_reference(frost_device, model, rows):
+    g = GEOMETRIES[model]
+    case = make_case(rows, 1, seed=rows, device=frost_device, form="decode", g=g)
     ssm, conv = case.ssm_state.clone(), case.conv_state.clone()
-    q, out = _outputs(rows, frost_device)
+    q, out = _outputs(g, rows, frost_device)
     ret = qwen_3_5_gdn_block_decode(
-        **_tensors(case, ssm, conv), geometry=GEOMETRY, out=q, out_bf16=out
+        **_tensors(case, ssm, conv),
+        geometry=Qwen35GdnGeometry(**g),
+        out=q,
+        out_bf16=out,
     )
     assert ret is q
     torch.cuda.synchronize()
     _check(case, q, out, ssm, conv)
 
 
-def test_decode_fp32_params_and_dim_first_conv_pool(frost_device):
+@pytest.mark.parametrize("model", list(GEOMETRIES))
+def test_decode_fp32_params_and_dim_first_conv_pool(frost_device, model):
     """FP32 dt_bias and norm weight (another plan), a conv pool stored ``[slots, C, 3]``, the plan's own FP8 output."""
+    g = GEOMETRIES[model]
     case = make_case(
         4,
         1,
@@ -95,28 +104,31 @@ def test_decode_fp32_params_and_dim_first_conv_pool(frost_device):
         form="decode",
         param_dtypes=(torch.float32, torch.float32, torch.float32),
         conv_dim_first=True,
+        g=g,
     )
     ssm, conv = case.ssm_state.clone(), case.conv_state.clone()
-    _, out = _outputs(4, frost_device)
+    _, out = _outputs(g, 4, frost_device)
     q = qwen_3_5_gdn_block_decode(
-        **_tensors(case, ssm, conv), geometry=GEOMETRY, out_bf16=out
+        **_tensors(case, ssm, conv), geometry=Qwen35GdnGeometry(**g), out_bf16=out
     )
     torch.cuda.synchronize()
     _check(case, q, out, ssm, conv)
 
 
-def test_decode_cuda_graph_replay_matches_eager(frost_device):
+@pytest.mark.parametrize("model", list(GEOMETRIES))
+def test_decode_cuda_graph_replay_matches_eager(frost_device, model):
+    g = GEOMETRIES[model]
     rows = 4
-    case = make_case(rows, 1, seed=11, device=frost_device, form="decode")
+    case = make_case(rows, 1, seed=11, device=frost_device, form="decode", g=g)
     plan = prepare_qwen_3_5_gdn_block(
-        "decode", geometry=GEOMETRY, device=frost_device, requests=rows
+        "decode", geometry=Qwen35GdnGeometry(**g), device=frost_device, requests=rows
     )
     ssm_a, conv_a = case.ssm_state.clone(), case.conv_state.clone()
-    q_a, out_a = _outputs(rows, frost_device)
+    q_a, out_a = _outputs(g, rows, frost_device)
     plan.run(**_tensors(case, ssm_a, conv_a), out=q_a, out_bf16=out_a)
 
     ssm_b, conv_b = case.ssm_state.clone(), case.conv_state.clone()
-    q_b, out_b = _outputs(rows, frost_device)
+    q_b, out_b = _outputs(g, rows, frost_device)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         plan.run(**_tensors(case, ssm_b, conv_b), out=q_b, out_bf16=out_b)

@@ -1,6 +1,7 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""Time the backends of the experimental Qwen 3.5 GDN block at the Qwen3.8-27B geometry.
+"""Time the backends of the experimental Qwen 3.5 GDN block at the Qwen3.8-27B geometry (``--geometry 27b``, the default)
+or the Qwen3.6-35B-A3B geometry (``--geometry 35b``: d_model 2048, 32 V heads; also Qwen4-35B-A3B's GDN geometry).
 
 Every registered backend runs the same plan-bound call (decode rows, MTP verify requests x T) under CUDA-graph replay
 with a cold L2 (CUDA-event timing of graph replays), in two passes, the second in reverse backend order; each cell is
@@ -10,6 +11,7 @@ serving chain the block replaces lives in the serving framework.
 
     python benchmarks/bench_qwen_3_5_gdn_block.py --backends frost
     python benchmarks/bench_qwen_3_5_gdn_block.py --register my_pkg.gdn_backend --backends frost mine
+    python benchmarks/bench_qwen_3_5_gdn_block.py --geometry 35b --backends cutedsl --verify-requests
 """
 
 import argparse
@@ -26,18 +28,27 @@ from flashinfer.qwen_3_5_gdn_block import (
 )
 from flashinfer.testing.utils import bench_gpu_time_with_cudagraph
 
-GEOMETRY = Qwen35GdnGeometry(
-    d_model=5120,
-    num_v_heads=48,
-    num_k_heads=16,
-    head_k_dim=128,
-    head_v_dim=128,
-    conv_kernel=4,
-)
+GEOMETRIES = {
+    "27b": Qwen35GdnGeometry(
+        d_model=5120,
+        num_v_heads=48,
+        num_k_heads=16,
+        head_k_dim=128,
+        head_v_dim=128,
+        conv_kernel=4,
+    ),
+    "35b": Qwen35GdnGeometry(
+        d_model=2048,
+        num_v_heads=32,
+        num_k_heads=16,
+        head_k_dim=128,
+        head_v_dim=128,
+        conv_kernel=4,
+    ),
+}
 
 
-def make_inputs(form, requests, tokens, device):
-    g = GEOMETRY
+def make_inputs(g, form, requests, tokens, device):
     hv, hk, dk, dv, k = (
         g.num_v_heads,
         g.num_k_heads,
@@ -77,8 +88,7 @@ def make_inputs(form, requests, tokens, device):
     return x
 
 
-def touched_bytes(rows):
-    g = GEOMETRY
+def touched_bytes(g, rows):
     c = 2 * g.num_k_heads * g.head_k_dim + g.num_v_heads * g.head_v_dim
     state = 2 * rows * g.num_v_heads * g.head_v_dim * g.head_k_dim * 4
     weights = 2 * g.num_v_heads * g.d_model * 2 + c * g.conv_kernel * 2
@@ -86,15 +96,15 @@ def touched_bytes(rows):
     return state + weights + activations + rows * c * g.conv_kernel * 2
 
 
-def time_plan(plan, form, requests, tokens, device, props):
+def time_plan(plan, g, form, requests, tokens, device, props):
     # Cold L2 by rotating whole input sets inside the graph: the utility's
     # clone-based rotation would make the strided qkv / z views contiguous, a
     # different binding than serving passes.
     n_sets = min(
         64,
-        max(4, -(-3 * props.L2_cache_size // touched_bytes(requests * tokens))),
+        max(4, -(-3 * props.L2_cache_size // touched_bytes(g, requests * tokens))),
     )
-    sets = [make_inputs(form, requests, tokens, device) for _ in range(n_sets)]
+    sets = [make_inputs(g, form, requests, tokens, device) for _ in range(n_sets)]
     for x in sets:
         plan.run(**x)
     rotation = itertools.cycle(sets)
@@ -110,6 +120,7 @@ def time_plan(plan, form, requests, tokens, device, props):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--backends", nargs="+", default=["frost"])
+    p.add_argument("--geometry", choices=sorted(GEOMETRIES), default="27b")
     p.add_argument("--register", nargs="*", default=[])
     p.add_argument("--decode-rows", nargs="*", type=int, default=[1, 2, 4, 8, 16])
     p.add_argument("--verify-requests", nargs="*", type=int, default=[1, 2, 4])
@@ -117,6 +128,7 @@ def main():
     args = p.parse_args()
     for m in args.register:
         importlib.import_module(m)
+    geometry = GEOMETRIES[args.geometry]
 
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
@@ -135,7 +147,7 @@ def main():
         for backend in args.backends:
             sup = qwen_3_5_gdn_block_support(
                 device,
-                GEOMETRY,
+                geometry,
                 form,
                 backend,
                 requests=requests,
@@ -144,7 +156,7 @@ def main():
             if sup.served:
                 plans[backend] = prepare_qwen_3_5_gdn_block(
                     form,
-                    geometry=GEOMETRY,
+                    geometry=geometry,
                     device=device,
                     requests=requests,
                     tokens_per_request=tokens,
@@ -156,7 +168,7 @@ def main():
         for order in (list(plans), list(plans)[::-1]):
             for backend in order:
                 times[backend] += time_plan(
-                    plans[backend], form, requests, tokens, device, props
+                    plans[backend], geometry, form, requests, tokens, device, props
                 )
         cells = [
             f"{statistics.median(times[b]) * 1e3:>9.2f} us"

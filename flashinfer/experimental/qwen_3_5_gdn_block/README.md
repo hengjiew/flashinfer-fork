@@ -122,6 +122,28 @@ two requests on, up to 4 requests (the fused conv's envelope; a grid within one 
 part reaches), with a channel-contiguous conv pool. The launch policies (CTAs per head, resident CTAs per SM, state-copy
 ring depth) follow the device's SM count and were tuned on a 148-SM B200.
 
+## The cutedsl backend
+
+`backends/cutedsl/`: one persistent, warp-specialized CuTe DSL kernel for SM100 (cc 10.0), decode form only, at
+16 K heads, head dims 128, conv kernel 4 and 32 V heads (Qwen3.6-35B-A3B and Qwen4-35B-A3B) or 48 V heads
+(Qwen3.8-27B); `d_model` any multiple of 256. One CTA of 384 threads per SM, scheduled with cluster launch control. The
+work unit is one (token, V head): its two FP32 state tiles (64 head_dim_v rows x 128, 32 KB each).
+
+- the load warp streams each unit's inputs and its two state tiles into shared-memory rings (6 tile stages) with bulk
+  copies;
+- two helper warps run the conv, the q / k L2 norm, the gates and the gated RMSNorm with FP8 output;
+- one compute warpgroup updates the state tiles in place;
+- the store warp writes the tiles and the new conv state back;
+- a 4-warp BA warpgroup computes each unit's b and a (`hidden ba_weight^T`), every warp a quarter of `d_model`.
+
+A claim is either an item's R units (R = V heads / K heads: one CTA reads the item's q / k conv history, convolves it
+once and writes it back) or a single unit (an item's R units may run on R CTAs; each convolves q / k, and an `atom.inc`
+ticket per (token, qk head), which wraps so that it is 0 between launches, lets the last reader write the new history).
+The host chooses per row count: single-unit claims while rows x V heads <= 1.5 x SMs; above that, item claims, except
+that when the items leave a last round of at most half the SMs, those items are claimed one unit at a time. Both conv
+pool layouts are served: `[slots, conv_dim, 3]` and channel-contiguous. Decode rows are limited to 128 by the load
+warp's slot table.
+
 ## What is validated
 
 `tests/experimental/qwen_3_5_gdn_block/` (GPU modules skip unless the device is cc 10.0 and the probe serves it):
@@ -134,6 +156,10 @@ ring depth) follow the device's SM count and were tuned on a 148-SM B200.
 - `test_frost_verify.py`: requests 1, 2, 4 x T 4, 6 (the last request a padding request from two on, random accepted
   counts), each under the device's launch policy and the 148-SM policy; a CUDA-graph replay; the typed decline of a conv
   pool the fused conv cannot read.
+- `test_cutedsl_decode.py`: the 27B and 35B-A3B geometries x rows 1, 2, 3, 4, 8, 16, 32, 64, 128 x both conv
+  pool layouts (the last row a padding row from two rows on; on a 148-SM B200 rows 1-4 use single-unit claims, 32 item
+  claims with a last round of single units, the others item claims); FP32 parameters without a BF16 output; CUDA-graph
+  replays bitwise equal to the eager run at 4 and 32 rows.
 
 The reference (`reference.py`) is pure torch: the whole chain with the kernels' rounding points, the recurrence in
 FP64. Inputs are small-magnitude and seeded; `hidden` in {-1, 0, 1} and `ba_weight` in k/256 make the BA projection

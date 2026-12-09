@@ -22,6 +22,7 @@ from typing import Callable, Dict, List, Optional, Protocol, Tuple
 
 import torch
 
+from .backends.cutedsl import admission as _cutedsl_admission
 from .backends.frost import admission as _frost_admission
 from .support import Qwen35GdnDecline, Qwen35GdnGeometry, require_served
 
@@ -723,3 +724,12 @@ def _build_frost(spec: Qwen35GdnPlanSpec) -> Qwen35GdnRunner:
 
 
 register_backend("frost", _frost_admission.support, _build_frost)
+
+
+def _build_cutedsl(spec: Qwen35GdnPlanSpec) -> Qwen35GdnRunner:
+    from .backends.cutedsl.runner import build
+
+    return build(spec)
+
+
+register_backend("cutedsl", _cutedsl_admission.support, _build_cutedsl)

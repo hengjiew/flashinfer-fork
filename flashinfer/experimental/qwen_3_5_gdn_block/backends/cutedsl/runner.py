@@ -1,0 +1,98 @@
+# Copyright (c) 2026 by FlashInfer team.
+# SPDX-License-Identifier: Apache-2.0
+"""The cutedsl runner: a plan's checked inputs bound to ``gdn.CuteDslGdn``.
+
+``CuteDslGdn`` compiles per binding (conv / SSM pool strides, parameter dtypes, whether a BF16 output is written) and
+launches with the row count as a runtime value; plans of one device, epsilon and geometry share one instance and its
+compiled kernels.
+"""
+
+from __future__ import annotations
+
+import threading
+from typing import Dict
+
+import torch
+
+from ...api import Qwen35GdnInputs, Qwen35GdnPlanSpec
+from . import admission
+from .gdn import (
+    HEAD_DIM,
+    MAX_TOKENS,
+    NUM_HEADS_QK,
+    CONV_WIDTH,
+    BA_STEP_ELEMENTS,
+    CuteDslGdn,
+)
+
+_KERNELS: Dict[tuple, CuteDslGdn] = {}
+_KERNELS_LOCK = threading.Lock()
+
+
+def _kernel(spec: Qwen35GdnPlanSpec) -> CuteDslGdn:
+    g = spec.geometry
+    key = (spec.device, g.norm_eps, g.num_v_heads, g.d_model)
+    with _KERNELS_LOCK:
+        if key not in _KERNELS:
+            _KERNELS[key] = CuteDslGdn(
+                spec.device, g.norm_eps, g.num_v_heads, g.d_model
+            )
+        return _KERNELS[key]
+
+
+class CuteDslDecodeRunner:
+    def __init__(self, spec: Qwen35GdnPlanSpec):
+        self.spec = spec
+        self.kernel = _kernel(spec)
+
+    @staticmethod
+    def _args(x: Qwen35GdnInputs) -> tuple:
+        return (
+            x.qkv,
+            x.z,
+            x.hidden,
+            x.ba_weight,
+            x.conv_state,
+            x.conv_weight,
+            x.ssm_state,
+            x.state_indices,
+            x.A_log,
+            x.dt_bias,
+            x.norm_weight,
+            x.out_scale,
+            x.out,
+            x.out_bf16,
+        )
+
+    def prepare(self, inputs: Qwen35GdnInputs) -> None:
+        self.kernel.compile(*self._args(inputs))
+
+    def run(self, inputs: Qwen35GdnInputs) -> None:
+        self.kernel(*self._args(inputs))
+
+
+def _check_mirrored() -> None:
+    """The rules ``admission`` mirrors, re-read from the kernel module: a drift fails the plan, loudly."""
+    mirrored = {
+        "MAX_TOKENS": (MAX_TOKENS, admission.DECODE_MAX_ROWS),
+        "NUM_HEADS_QK": (NUM_HEADS_QK, admission.FIXED_GEOMETRY["num_k_heads"]),
+        "HEAD_DIM": (HEAD_DIM, admission.FIXED_GEOMETRY["head_k_dim"]),
+        "CONV_WIDTH": (CONV_WIDTH, admission.FIXED_GEOMETRY["conv_kernel"]),
+        "BA_STEP_ELEMENTS": (BA_STEP_ELEMENTS, admission.D_MODEL_MULTIPLE),
+    }
+    for name, (kernel_value, admission_value) in mirrored.items():
+        if kernel_value != admission_value:
+            raise RuntimeError(
+                f"cutedsl admission mirrors {name}={admission_value}, the kernel has {kernel_value}"
+            )
+
+
+def build(spec: Qwen35GdnPlanSpec):
+    """The cutedsl ``build_fn``."""
+    if spec.device.type != "cuda":
+        raise NotImplementedError("cutedsl runs on CUDA devices")
+    if spec.form != "decode":
+        raise NotImplementedError("cutedsl serves the decode form only")
+    _check_mirrored()
+    with torch.cuda.device(spec.device):
+        return CuteDslDecodeRunner(spec)

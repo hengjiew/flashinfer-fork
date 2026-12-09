@@ -1,22 +1,20 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 # ruff: noqa: E501, SIM102, B905
-"""FROST decode GDN block for Qwen3.8-27B and Qwen3.6-35B-A3B (TP1): BA projection,
-causal conv + SiLU, gated delta rule state update, gated RMSNorm and static FP8
-output quantization in one launch, after the FP8 QKVZ projection.
+"""FROST decode GDN block for Qwen3.8-27B (TP1): BA projection, causal conv + SiLU,
+gated delta rule state update, gated RMSNorm and static FP8 output quantization
+in one launch, after the FP8 QKVZ projection.
 
-Grid: HV V heads x CTAS-CTA clusters x request rows; each cluster owns one V
-head's 128 state rows. Q/K convolution history is shared by the HV / 16 V heads
-of a K head: every reader CTA recomputes it, and the last of the HV / 16 x CTAS
-readers (a relaxed per-request ticket) shifts the history. Request rows with
-state slot <= 0 (a padding row) write zeros and leave all state untouched.
-Rounding follows the unfused op chain: BA in BF16, convolution SiLU in the
-ex2.approx PTX form, BF16 core output, BF16 normed value, then FP32-reciprocal
-FP8 quantization.
+Grid: 48 V heads x 4-CTA clusters x request rows; each cluster owns one V head's
+128 state rows. Q/K convolution history is shared by the three V heads of a K
+head: every reader CTA recomputes it, and the last of the 12 readers (a relaxed
+per-request ticket) shifts the history. Request rows with state slot <= 0 (a
+padding row) write zeros and leave all state untouched. Rounding follows the
+unfused op chain: BA in BF16, convolution SiLU in the ex2.approx PTX form, BF16
+core output, BF16 normed value, then FP32-reciprocal FP8 quantization.
 
-Fixed shapes: 16 K heads, head dim 128, conv width 4. The V-head count HV and
-the hidden size D are compile-time parameters: 48 and 5120 (Qwen3.8-27B), 32 and
-2048 (Qwen3.6-35B-A3B).
+Shapes are fixed: 16 K heads, 48 V heads, head dim 128, conv width 4, hidden
+5120.
 """
 
 from typing import Any
@@ -279,28 +277,22 @@ def kernel(
     WARPS: cutlass.Constexpr,
     PROUND: cutlass.Constexpr,
     DEBUG: cutlass.Constexpr,
-    HV: cutlass.Constexpr,
-    D: cutlass.Constexpr,
 ):
     tid, _, _ = cute.arch.thread_idx()
     bid, row, _ = cute.arch.block_idx()
     rank = bid % CTAS
     head = bid // CTAS
-    # V heads per K head, value width and conv width (Q | K | V channels).
-    GQA: cutlass.Constexpr = HV // 16
-    VD: cutlass.Constexpr = HV * 128
-    CD: cutlass.Constexpr = 4096 + VD
-    kh = head // GQA
+    kh = head // 3
     # Independent request rows own separate inputs, output rows and read-completion counters.
-    # All CTAs in a cluster have the same row/state slot.
-    x = cute.make_tensor(x.iterator + row * XS, cute.make_layout(CD))
-    a = cute.make_tensor(a.iterator + row * AS, cute.make_layout(HV))
-    b = cute.make_tensor(b.iterator + row * BS, cute.make_layout(HV))
-    z = cute.make_tensor(z.iterator + row * ZS, cute.make_layout(VD))
-    out = cute.make_tensor(out.iterator + row * VD, cute.make_layout(VD))
-    raw = cute.make_tensor(raw.iterator + row * VD, cute.make_layout(VD))
-    convout = cute.make_tensor(convout.iterator + row * CD, cute.make_layout(CD))
-    qout = cute.make_tensor(qout.iterator + row * VD, cute.make_layout(VD))
+    # All CTAs in a four-CTA cluster have the same row/state slot.
+    x = cute.make_tensor(x.iterator + row * XS, cute.make_layout(10240))
+    a = cute.make_tensor(a.iterator + row * AS, cute.make_layout(48))
+    b = cute.make_tensor(b.iterator + row * BS, cute.make_layout(48))
+    z = cute.make_tensor(z.iterator + row * ZS, cute.make_layout(6144))
+    out = cute.make_tensor(out.iterator + row * 6144, cute.make_layout(6144))
+    raw = cute.make_tensor(raw.iterator + row * 6144, cute.make_layout(6144))
+    convout = cute.make_tensor(convout.iterator + row * 10240, cute.make_layout(10240))
+    qout = cute.make_tensor(qout.iterator + row * 6144, cute.make_layout(6144))
     counts = cute.make_tensor(counts.iterator + row * 512, cute.make_layout(512))
     lane = tid % 16
     warp = tid // 16
@@ -333,12 +325,14 @@ def kernel(
         )
         bdot = cutlass.Float32(0)
         adot = cutlass.Float32(0)
-        for chunk in cutlass.range_constexpr((D + WARPS * 256 - 1) // (WARPS * 256)):
+        for chunk in cutlass.range_constexpr((5120 + WARPS * 256 - 1) // (WARPS * 256)):
             kk = chunk * WARPS * 256 + tid * 8
-            if kk < D:
-                hx = ld_global_v4_u32(get_ptr_as_int64(hidden, row * D + kk))
-                bw = ld_global_v4_u32(get_ptr_as_int64(baweight, head * D + kk))
-                aw = ld_global_v4_u32(get_ptr_as_int64(baweight, (head + HV) * D + kk))
+            if kk < 5120:
+                hx = ld_global_v4_u32(get_ptr_as_int64(hidden, row * 5120 + kk))
+                bw = ld_global_v4_u32(get_ptr_as_int64(baweight, head * 5120 + kk))
+                aw = ld_global_v4_u32(
+                    get_ptr_as_int64(baweight, (head + 48) * 5120 + kk)
+                )
                 for j in cutlass.range_constexpr(4):
                     h0, h1 = bfloat2_to_float2_scaled(hx[j], cutlass.Float32(1))
                     b0, b1 = bfloat2_to_float2_scaled(bw[j], cutlass.Float32(1))
@@ -373,16 +367,15 @@ def kernel(
             if cutlass.const_expr(DEBUG):
                 convout[channel] = value.to(cutlass.BFloat16)
         # Every CTA publishes completion of its old Q/K-history reads. Nobody
-        # waits for another cluster. The last of the GQA x CTAS readers performs
-        # the state shift.
+        # waits for another cluster. The last of12CTAs performs the state shift.
         cute.arch.barrier()
         if tid == 0:
             ticket[0] = reader_done(
-                get_ptr_as_int64(counts, kh * 32), cutlass.Int32(GQA * CTAS - 1)
+                get_ptr_as_int64(counts, kh * 32), cutlass.Int32(3 * CTAS - 1)
             )
         cute.arch.barrier()
-        # The last ticket proves every reader completed; exactly one CTA writes.
-        if ticket[0] == GQA * CTAS - 1:
+        # Ticket11 proves all twelve readers completed; exactly one CTA writes.
+        if ticket[0] == 3 * CTAS - 1:
             for chunk in cutlass.range_constexpr(
                 (256 + WARPS * 32 - 1) // (WARPS * 32)
             ):
@@ -428,8 +421,8 @@ def kernel(
         avalue = atotal.to(cutlass.BFloat16).to(cutlass.Float32)
         if cutlass.const_expr(DEBUG):
             if tid == 0 and rank == 0:
-                ba_out[row * (2 * HV) + head] = bvalue.to(cutlass.BFloat16)
-                ba_out[row * (2 * HV) + head + HV] = avalue.to(cutlass.BFloat16)
+                ba_out[row * 96 + head] = bvalue.to(cutlass.BFloat16)
+                ba_out[row * 96 + head + 48] = avalue.to(cutlass.BFloat16)
         av = avalue + dt[head].to(cutlass.Float32)
         soft = av
         if av <= cutlass.Float32(20):
@@ -602,8 +595,6 @@ def launch(
     WARPS: cutlass.Constexpr,
     PROUND: cutlass.Constexpr,
     DEBUG: cutlass.Constexpr,
-    HV: cutlass.Constexpr,
-    D: cutlass.Constexpr,
     stream: cuda.CUstream,
 ):
     kernel(
@@ -641,10 +632,8 @@ def launch(
         WARPS,
         PROUND,
         DEBUG,
-        HV,
-        D,
     ).launch(
-        grid=(HV * CTAS, BATCH, 1),
+        grid=(48 * CTAS, BATCH, 1),
         block=(32 * WARPS, 1, 1),
         cluster=(CTAS, 1, 1),
         stream=stream,
@@ -660,16 +649,15 @@ def _flat(t: torch.Tensor):
 
 
 class FrostGdnConsumer:
-    """Compiled per (geometry, request rows, cache/input strides), shared by every
-    GDN layer: all per-layer tensors are launch arguments.
+    """Compiled per (request rows, cache/input strides), shared by every GDN
+    layer: all per-layer tensors are launch arguments.
 
-    Inputs per launch, at HV V heads and hidden size D: ``x`` the QKV part of the
-    projected QKVZ rows (BF16, row-strided view), ``z`` its Z part viewed
-    [rows, HV, 128], ``hidden`` the BF16 normed layer input (BA projection
-    source), the layer's conv weight [4096 + 128 HV, 4], A_log, dt_bias,
-    gated-norm weight, BA weight [2 HV, D], conv and SSM state pools, per-row
-    state slots and the static FP8 output scale. Outputs: ``qout`` FP8
-    [rows, HV, 128] (and the BF16 norm in ``out``)."""
+    Inputs per launch: ``x`` the QKV part of the projected QKVZ rows (BF16,
+    row-strided view), ``z`` its Z part viewed [rows, 48, 128], ``hidden`` the
+    BF16 normed layer input (BA projection source), the layer's conv weight
+    [10240, 4], A_log, dt_bias, gated-norm weight, BA weight [96, 5120], conv
+    and SSM state pools, per-row state slots and the static FP8 output scale.
+    Outputs: ``qout`` FP8 [rows, 48, 128] (and the BF16 norm in ``out``)."""
 
     WARPS = 4
 
@@ -677,17 +665,12 @@ class FrostGdnConsumer:
         self,
         device: torch.device,
         eps: float,
-        num_v_heads: int,
-        d_model: int,
         debug: bool = False,
         ctas: int | None = None,
         warps: int | None = None,
     ):
         self.device = device
         self.eps = float(eps)
-        self.hv = num_v_heads
-        self.d_model = d_model
-        self.conv_dim = 4096 + 128 * num_v_heads
         self.debug = debug
         assert ctas in (None, 1, 2, 4)
         self.fixed_ctas = ctas
@@ -696,13 +679,10 @@ class FrostGdnConsumer:
         self.buffers: dict[int, dict[str, torch.Tensor]] = {}
 
     def ctas(self, rows: int) -> int:
-        """CTAs per V head, measured on a 148-SM B200: at 48 V heads two are
-        faster at one row and one from two rows on; at 32 V heads four are faster
-        at one or two rows and one from four rows on."""
+        """CTAs per V head: two are faster at one or two rows, one from four rows
+        on."""
         if self.fixed_ctas is not None:
             return self.fixed_ctas
-        if self.hv == 32:
-            return 4 if rows <= 2 else 1
         return 2 if rows == 1 else 1
 
     def warps(self, rows: int) -> int:
@@ -712,25 +692,17 @@ class FrostGdnConsumer:
         if rows not in self.buffers:
             dev = self.device
             self.buffers[rows] = dict(
-                qout=torch.empty(
-                    rows, self.hv, 128, dtype=torch.float8_e4m3fn, device=dev
-                ),
-                out=torch.empty(rows, self.hv, 128, dtype=torch.bfloat16, device=dev),
+                qout=torch.empty(rows, 48, 128, dtype=torch.float8_e4m3fn, device=dev),
+                out=torch.empty(rows, 48, 128, dtype=torch.bfloat16, device=dev),
                 counts=torch.zeros(rows * 16 * 32, dtype=torch.int32, device=dev),
-                dummy_ab=torch.zeros(
-                    rows, 2 * self.hv, dtype=torch.bfloat16, device=dev
-                ),
-                dummy_x=torch.zeros(
-                    rows, self.conv_dim, dtype=torch.bfloat16, device=dev
-                ),
-                raw=torch.zeros(rows, self.hv, 128, dtype=torch.bfloat16, device=dev),
+                dummy_ab=torch.zeros(rows, 96, dtype=torch.bfloat16, device=dev),
+                dummy_x=torch.zeros(rows, 10240, dtype=torch.bfloat16, device=dev),
+                raw=torch.zeros(rows, 48, 128, dtype=torch.bfloat16, device=dev),
             )
         return self.buffers[rows]
 
     def key(self, rows, x, cs, state, z):
         return (
-            self.hv,
-            self.d_model,
             rows,
             self.ctas(rows),
             self.warps(rows),
@@ -749,8 +721,8 @@ class FrostGdnConsumer:
             _flat(x),
             _flat(cs),
             _flat(cw),
-            _flat(ab[:, self.hv :]),
-            _flat(ab[:, : self.hv]),
+            _flat(ab[:, 48:]),
+            _flat(ab[:, :48]),
             _flat(al),
             _flat(dt),
             _flat(state),
@@ -772,8 +744,7 @@ class FrostGdnConsumer:
         key = self.key(rows, x, cs, state, z)
         if key in self.compiled:
             return
-        assert cs.shape[1:] == (self.conv_dim, 3)
-        assert state.shape[1:] == (self.hv, 128, 128)
+        assert cs.shape[1:] == (10240, 3) and state.shape[1:] == (48, 128, 128)
         assert state.stride()[1:] == (16384, 128, 1) and state.dtype == torch.float32
         args = self._args(rows, x, cs, cw, al, dt, state, idx, z, w, scale, hidden, baw)
         ab_stride = self.outputs(rows)["dummy_ab"].stride(0)
@@ -793,13 +764,11 @@ class FrostGdnConsumer:
             self.warps(rows),
             True,
             self.debug,
-            self.hv,
-            self.d_model,
             make_fake_stream(),
         )
 
     def __call__(self, rows, x, cs, cw, al, dt, state, idx, z, w, scale, hidden, baw):
-        """Returns the FP8 [rows, HV, 128] output buffer."""
+        """Returns the FP8 [rows, 48, 128] output buffer."""
         key = self.key(rows, x, cs, state, z)
         args = self._args(rows, x, cs, cw, al, dt, state, idx, z, w, scale, hidden, baw)
         self.compiled[key](

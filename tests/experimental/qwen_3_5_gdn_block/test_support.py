@@ -21,7 +21,7 @@ from flashinfer.qwen_3_5_gdn_block import (
     qwen_3_5_gdn_block_support,
     qwen_3_5_gdn_block_verify,
 )
-from tests.experimental.qwen_3_5_gdn_block.reference import QWEN36_35B_A3B, QWEN38_27B
+from tests.experimental.qwen_3_5_gdn_block.reference import QWEN38_27B
 
 pytestmark = pytest.mark.cpu_only
 
@@ -60,16 +60,6 @@ def test_geometry_form_checks_and_derived_widths():
             (CPU, Qwen35GdnGeometry(**dict(QWEN38_27B, num_v_heads=32)), "verify"),
             "geometry",
             "num_v_heads",
-        ),
-        (
-            (CPU, Qwen35GdnGeometry(**QWEN36_35B_A3B), "verify"),
-            "geometry",
-            "num_v_heads",
-        ),
-        (
-            (CPU, Qwen35GdnGeometry(**QWEN36_35B_A3B), "decode"),
-            "device",
-            "no CUDA device",
         ),
         ((CPU, FROST, "decode"), "device", "no CUDA device"),
         (("not a device", FROST, "verify"), "device", "no CUDA device"),

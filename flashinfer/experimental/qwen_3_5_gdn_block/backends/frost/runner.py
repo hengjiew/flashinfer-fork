@@ -41,10 +41,7 @@ def _not_compiled(form: str) -> RuntimeError:
 class FrostDecodeRunner:
     def __init__(self, spec: Qwen35GdnPlanSpec):
         self.spec = spec
-        g = spec.geometry
-        self.kernel = FrostGdnConsumer(
-            spec.device, g.norm_eps, g.num_v_heads, g.d_model
-        )
+        self.kernel = FrostGdnConsumer(spec.device, spec.geometry.norm_eps)
         self.kernel.compiled = _shared_compiled(spec)
         self.buffers = self.kernel.outputs(spec.rows)
         self.scratch_bf16 = self.buffers["out"]

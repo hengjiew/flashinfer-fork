@@ -22,7 +22,7 @@ FIXED_GEOMETRY = {
 }
 #: V-head counts the kernel serves: 16 R, with R = 2 or 3 V heads per K head
 NUM_V_HEADS = (32, 48)
-#: the BA GEMV's step (gdn.BA_STEP_ELEMENTS)
+#: the BA GEMV's step (gdn.BA_STEP_ELEMENTS); the ba-input kernel (b and a precomputed) reads no hidden
 D_MODEL_MULTIPLE = 256
 #: tokens the load warp's slot table holds (gdn.MAX_TOKENS)
 DECODE_MAX_ROWS = 128
@@ -34,8 +34,10 @@ def support(
     form: str,
     requests: Optional[int],
     tokens_per_request: Optional[int],
+    ba_input: bool = False,
 ) -> Optional[Qwen35GdnDecline]:
-    """The cutedsl backend's support function (the registry's ``support_fn``)."""
+    """The cutedsl backend's support function (the registry's ``support_fn``); ``ba_input``: b and a precomputed
+    (the ba-input kernel)."""
     off = {
         k: getattr(geometry, k)
         for k, v in FIXED_GEOMETRY.items()
@@ -44,13 +46,13 @@ def support(
     if (
         off
         or geometry.num_v_heads not in NUM_V_HEADS
-        or geometry.d_model % D_MODEL_MULTIPLE
+        or (not ba_input and geometry.d_model % D_MODEL_MULTIPLE)
     ):
         return Qwen35GdnDecline(
             "geometry",
-            "cutedsl serves 16 K heads, head dims 128, conv kernel 4, 32 or 48 V heads and d_model a multiple "
-            f"of {D_MODEL_MULTIPLE}; got num_v_heads={geometry.num_v_heads}, d_model={geometry.d_model}, other "
-            f"differences {off}",
+            "cutedsl serves 16 K heads, head dims 128, conv kernel 4, 32 or 48 V heads and (unless b and a come "
+            f"precomputed) d_model a multiple of {D_MODEL_MULTIPLE}; got num_v_heads={geometry.num_v_heads}, "
+            f"d_model={geometry.d_model}, other differences {off}",
         )
     cc = device_cc(device)
     if cc != SUPPORTED_CC:

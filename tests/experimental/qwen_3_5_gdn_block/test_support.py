@@ -1,7 +1,8 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 """CPU: the geometry, the support probe (never raises; typed declines), the plan-time errors, the backend registry
-and plan cache with a fake backend, and import isolation (no kernel or DSL load until a FROST plan is built)."""
+and plan cache with a fake backend, plans that take b and a precomputed (``ba_input``), and import isolation (no kernel
+or DSL load until a FROST plan is built)."""
 
 import os
 import pathlib
@@ -12,6 +13,9 @@ import pytest
 import torch
 
 from flashinfer.experimental.qwen_3_5_gdn_block import api, support
+from flashinfer.experimental.qwen_3_5_gdn_block.backends.cutedsl import (
+    admission as cutedsl_admission,
+)
 from flashinfer.experimental.qwen_3_5_gdn_block.backends.frost import admission
 from flashinfer.qwen_3_5_gdn_block import (
     Qwen35GdnDecline,
@@ -21,7 +25,7 @@ from flashinfer.qwen_3_5_gdn_block import (
     qwen_3_5_gdn_block_support,
     qwen_3_5_gdn_block_verify,
 )
-from tests.experimental.qwen_3_5_gdn_block.reference import QWEN38_27B
+from tests.experimental.qwen_3_5_gdn_block.reference import QWEN36_35B_A3B, QWEN38_27B
 
 pytestmark = pytest.mark.cpu_only
 
@@ -320,6 +324,119 @@ def test_bind_inputs_names_the_operand(fake_backend, name, value, match):
     t[name] = value
     with pytest.raises(ValueError, match=match):
         qwen_3_5_gdn_block_decode(**t, geometry=SMALL, backend="fake")
+
+
+# --------------------------------------------------------------------------- b and a precomputed (ba_input)
+
+
+def test_ba_input_support():
+    """FROST's support function has no ba_input parameter: a typed decline before any device check. cutedsl serves
+    ba_input decode plans and then drops its d_model rule (no BA projection)."""
+    for form in ("decode", "verify"):
+        sup = qwen_3_5_gdn_block_support(CPU, FROST, form, ba_input=True)
+        assert not sup.served and sup.kind == "form" and "precomputed" in sup.reason, (
+            sup
+        )
+    with pytest.raises(NotImplementedError, match="precomputed"):
+        prepare_qwen_3_5_gdn_block(
+            "decode", geometry=FROST, device=CPU, requests=1, ba_input=True
+        )
+    sup = qwen_3_5_gdn_block_support(CPU, FROST, "decode", ba_input=1)
+    assert not sup.served and sup.kind == "argument", sup
+
+
+def test_cutedsl_ba_input_admission(monkeypatch):
+    monkeypatch.setattr(cutedsl_admission, "device_cc", lambda device: (10, 0))
+    monkeypatch.setattr(
+        "flashinfer.cute_dsl.availability.is_cute_dsl_available", lambda: True
+    )
+    odd = Qwen35GdnGeometry(**dict(QWEN36_35B_A3B, d_model=1000))
+    for g in (Qwen35GdnGeometry(**QWEN36_35B_A3B), odd):
+        sup = qwen_3_5_gdn_block_support(
+            "cuda:0", g, "decode", "cutedsl", requests=128, ba_input=True
+        )
+        assert sup.served, sup
+    sup = qwen_3_5_gdn_block_support("cuda:0", odd, "decode", "cutedsl")
+    assert not sup.served and sup.kind == "geometry", sup
+    sup = qwen_3_5_gdn_block_support(
+        "cuda:0", FROST, "verify", "cutedsl", ba_input=True
+    )
+    assert not sup.served and sup.kind == "shape", sup
+
+
+@pytest.fixture
+def fake_ba_backend():
+    built = []
+
+    def support_fn(
+        device, geometry, form, requests, tokens_per_request, ba_input=False
+    ):
+        return None
+
+    def build_fn(spec):
+        built.append(_Recorder(spec))
+        return built[-1]
+
+    api.register_backend("fake_ba", support_fn, build_fn)
+    yield built
+    api.unregister_backend("fake_ba")
+    api.clear_plan_cache()
+
+
+def test_ba_input_plans_with_a_fake_backend(fake_ba_backend):
+    t = _tensors(SMALL, 3, 1, "decode")
+    hidden, ba_weight = t.pop("hidden"), t.pop("ba_weight")
+    ba = torch.zeros(5, 16, dtype=torch.bfloat16)[
+        :3, :8
+    ]  # [rows, 2 Hv], row stride 32 bytes
+    qwen_3_5_gdn_block_decode(
+        **t, hidden=None, ba_weight=None, ba=ba, geometry=SMALL, backend="fake_ba"
+    )
+    qwen_3_5_gdn_block_decode(
+        **t, hidden=hidden, ba_weight=ba_weight, geometry=SMALL, backend="fake_ba"
+    )
+    assert [r.spec.ba_input for r in fake_ba_backend] == [True, False]
+    inputs = fake_ba_backend[0].ran[-1]
+    assert inputs.ba is ba and inputs.hidden is None and inputs.ba_weight is None
+    assert fake_ba_backend[1].ran[-1].ba is None
+
+    for kw, match in (
+        (dict(hidden=hidden, ba_weight=ba_weight, ba=ba), "not both"),
+        (dict(hidden=None, ba_weight=None), "hidden must be"),
+        (
+            dict(
+                hidden=None, ba_weight=None, ba=torch.zeros(3, 6, dtype=torch.bfloat16)
+            ),
+            "ba must have shape",
+        ),
+        (
+            dict(
+                hidden=None,
+                ba_weight=None,
+                ba=torch.zeros(3, 8, 2, dtype=torch.bfloat16)[:, :, 0],
+            ),
+            "column axis must be contiguous",
+        ),
+    ):
+        with pytest.raises(ValueError, match=match):
+            qwen_3_5_gdn_block_decode(**t, **kw, geometry=SMALL, backend="fake_ba")
+
+    plan = prepare_qwen_3_5_gdn_block(
+        "decode", geometry=SMALL, device=CPU, requests=3, backend="fake_ba"
+    )
+    with pytest.raises(ValueError, match="ba_input=False"):
+        qwen_3_5_gdn_block_decode(
+            **t, hidden=None, ba_weight=None, ba=ba, geometry=SMALL, plan=plan
+        )
+    with pytest.raises(ValueError, match="hidden and ba_weight must be None"):
+        prepare_qwen_3_5_gdn_block(
+            "decode",
+            geometry=SMALL,
+            device=CPU,
+            requests=3,
+            backend="fake_ba",
+            ba_input=True,
+        ).run(**t, hidden=hidden, ba_weight=ba_weight, ba=ba)
 
 
 # --------------------------------------------------------------------------- import isolation

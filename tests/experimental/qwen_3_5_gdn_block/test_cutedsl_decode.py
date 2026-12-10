@@ -1,7 +1,9 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 """GPU (SM100): the cutedsl decode backend against the pure-torch reference of the whole fused chain, at the
-Qwen3.8-27B (48 V heads) and Qwen3.6-35B-A3B (32 V heads) geometries, with both conv pool layouts.
+Qwen3.8-27B (48 V heads) and Qwen3.6-35B-A3B (32 V heads) geometries, with both conv pool layouts and both input forms
+(``hidden`` + ``ba_weight``: the BA-projection kernel; ``ba``: the ba-input kernel); and the ba-input kernel, given the
+BA projection's b and a, against the BA-projection kernel bit for bit.
 
 Tolerances are the FROST decode test's: FP8 bytes agree on more than 99.9% of the live outputs, the BF16 normed value
 within 2^-6 relative + 1e-3, the conv state bitwise, written SSM slots within 1e-4 of the FP64 recurrence and every
@@ -21,6 +23,7 @@ from flashinfer.qwen_3_5_gdn_block import (
 from tests.experimental.qwen_3_5_gdn_block.reference import (
     QWEN36_35B_A3B,
     QWEN38_27B,
+    ba_projection,
     make_case,
     quant_fp8,
     reference,
@@ -32,6 +35,8 @@ GEOMETRIES = {"27b": QWEN38_27B, "35b": QWEN36_35B_A3B}
 # 1-4: one unit per claim (q / k history tickets); 8, 16, 64, 128: item claims; 32: item claims and, on a 148-SM
 # B200, a last round of one-unit claims
 ROWS = [1, 2, 3, 4, 8, 16, 32, 64, 128]
+# input form: hidden + ba_weight (False) or b and a precomputed in ba (True)
+BA_INPUT = pytest.mark.parametrize("ba_input", [False, True], ids=["hidden", "ba"])
 
 
 @pytest.fixture
@@ -49,12 +54,16 @@ def device():
     return dev
 
 
-def _tensors(case, ssm, conv):
+def _tensors(case, ssm, conv, ba_input=False):
+    ba_operands = (
+        dict(hidden=None, ba_weight=None, ba=ba_projection(case))
+        if ba_input
+        else dict(hidden=case.hidden, ba_weight=case.ba_weight)
+    )
     return dict(
         qkv=case.qkv,
         z=case.z,
-        hidden=case.hidden,
-        ba_weight=case.ba_weight,
+        **ba_operands,
         A_log=case.A_log,
         dt_bias=case.dt_bias,
         ssm_state=ssm,
@@ -92,12 +101,13 @@ def _check(case, q, out, ssm, conv):
     assert err < 1e-4, err
 
 
+@BA_INPUT
 @pytest.mark.parametrize(
     "conv_dim_first", [False, True], ids=["channel_last", "dim_first"]
 )
 @pytest.mark.parametrize("rows", ROWS)
 @pytest.mark.parametrize("model", list(GEOMETRIES))
-def test_decode_matches_reference(device, model, rows, conv_dim_first):
+def test_decode_matches_reference(device, model, rows, conv_dim_first, ba_input):
     g = GEOMETRIES[model]
     case = make_case(
         rows,
@@ -111,7 +121,7 @@ def test_decode_matches_reference(device, model, rows, conv_dim_first):
     ssm, conv = case.ssm_state.clone(), case.conv_state.clone()
     q, out = _outputs(g, rows, device)
     ret = qwen_3_5_gdn_block_decode(
-        **_tensors(case, ssm, conv),
+        **_tensors(case, ssm, conv, ba_input),
         geometry=Qwen35GdnGeometry(**g),
         out=q,
         out_bf16=out,
@@ -122,8 +132,9 @@ def test_decode_matches_reference(device, model, rows, conv_dim_first):
     _check(case, q, out, ssm, conv)
 
 
+@BA_INPUT
 @pytest.mark.parametrize("model", list(GEOMETRIES))
-def test_decode_fp32_params_without_bf16_output(device, model):
+def test_decode_fp32_params_without_bf16_output(device, model, ba_input):
     """FP32 dt_bias and norm weight (another plan), no BF16 output, the plan's own FP8 output."""
     g = GEOMETRIES[model]
     case = make_case(
@@ -137,7 +148,9 @@ def test_decode_fp32_params_without_bf16_output(device, model):
     )
     ssm, conv = case.ssm_state.clone(), case.conv_state.clone()
     q = qwen_3_5_gdn_block_decode(
-        **_tensors(case, ssm, conv), geometry=Qwen35GdnGeometry(**g), backend=BACKEND
+        **_tensors(case, ssm, conv, ba_input),
+        geometry=Qwen35GdnGeometry(**g),
+        backend=BACKEND,
     )
     torch.cuda.synchronize()
     ref_out, ref_q, ref_ssm, ref_conv, live = reference(case, "decode")
@@ -146,9 +159,10 @@ def test_decode_fp32_params_without_bf16_output(device, model):
     assert torch.equal(conv, ref_conv)
 
 
+@BA_INPUT
 @pytest.mark.parametrize("rows", [4, 32], ids=["unit_claims", "mixed_claims"])
 @pytest.mark.parametrize("model", list(GEOMETRIES))
-def test_decode_cuda_graph_replay_matches_eager(device, model, rows):
+def test_decode_cuda_graph_replay_matches_eager(device, model, rows, ba_input):
     """Eager then graph replay: the q / k history tickets are back to 0 after every launch."""
     g = GEOMETRIES[model]
     case = make_case(rows, 1, seed=11, device=device, form="decode", g=g)
@@ -158,19 +172,78 @@ def test_decode_cuda_graph_replay_matches_eager(device, model, rows):
         device=device,
         requests=rows,
         backend=BACKEND,
+        ba_input=ba_input,
     )
     ssm_a, conv_a = case.ssm_state.clone(), case.conv_state.clone()
     q_a, out_a = _outputs(g, rows, device)
-    plan.run(**_tensors(case, ssm_a, conv_a), out=q_a, out_bf16=out_a)
+    plan.run(**_tensors(case, ssm_a, conv_a, ba_input), out=q_a, out_bf16=out_a)
 
     ssm_b, conv_b = case.ssm_state.clone(), case.conv_state.clone()
     q_b, out_b = _outputs(g, rows, device)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        plan.run(**_tensors(case, ssm_b, conv_b), out=q_b, out_bf16=out_b)
+        plan.run(**_tensors(case, ssm_b, conv_b, ba_input), out=q_b, out_bf16=out_b)
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(q_a.view(torch.uint8), q_b.view(torch.uint8))
     assert torch.equal(out_a, out_b)
     assert torch.equal(ssm_a, ssm_b) and torch.equal(conv_a, conv_b)
     _check(case, q_b, out_b, ssm_b, conv_b)
+
+
+_KERNELS: dict = {}
+
+
+def _host(device, model, ba_input):
+    """One host object per (model, kernel), so each compiles once for the whole module."""
+    from flashinfer.experimental.qwen_3_5_gdn_block.backends.cutedsl import gdn
+
+    key = (model, ba_input)
+    if key not in _KERNELS:
+        g = Qwen35GdnGeometry(**GEOMETRIES[model])
+        if ba_input:
+            _KERNELS[key] = gdn.CuteDslGdnBaInput(device, g.norm_eps, g.num_v_heads)
+        else:
+            _KERNELS[key] = gdn.CuteDslGdn(device, g.norm_eps, g.num_v_heads, g.d_model)
+    return _KERNELS[key]
+
+
+@pytest.mark.parametrize("rows", ROWS)
+@pytest.mark.parametrize("model", list(GEOMETRIES))
+def test_ba_input_kernel_matches_ba_projection_kernel(device, model, rows):
+    """The ba-input kernel given the BA projection's BF16 b and a (exact in make_case) against the BA-projection
+    kernel: the FP8 and BF16 outputs, the SSM pool and the conv pool bit for bit."""
+    g = GEOMETRIES[model]
+    case = make_case(rows, 1, seed=100 + rows, device=device, form="decode", g=g)
+    runs = (
+        (_host(device, model, False), (case.hidden, case.ba_weight)),
+        (_host(device, model, True), (ba_projection(case),)),
+    )
+    results = []
+    for kernel, ba_operands in runs:
+        ssm, conv = case.ssm_state.clone(), case.conv_state.clone()
+        q, out = _outputs(g, rows, device)
+        args = (
+            case.qkv,
+            case.z,
+            *ba_operands,
+            conv,
+            case.conv_weight,
+            ssm,
+            case.state_indices,
+            case.A_log,
+            case.dt_bias,
+            case.norm_weight,
+            case.out_scale,
+            q,
+            out,
+        )
+        kernel.compile(*args)
+        kernel(*args)
+        results.append((q.view(torch.uint8), out.view(torch.int16), ssm, conv))
+    torch.cuda.synchronize()
+    first, second = results
+    assert torch.equal(first[0], second[0])
+    assert torch.equal(first[1], second[1])
+    assert torch.equal(first[2].view(torch.int32), second[2].view(torch.int32))
+    assert torch.equal(first[3].view(torch.int16), second[3].view(torch.int16))

@@ -10,6 +10,7 @@ errors), so a shape the probe advertises is one ``prepare`` accepts.
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -17,8 +18,9 @@ import torch
 
 FEATURE = "Qwen 3.5 GDN block"
 FORMS: Tuple[str, ...] = ("decode", "verify")
-#: what a decline is about: a malformed argument, an unregistered backend, an unknown form, the device, the CuTe DSL
-#: install, the model geometry, or the step shape (requests / tokens per request)
+#: what a decline is about: a malformed argument, an unregistered backend, an unknown form or an input form the backend
+#: does not take (b and a precomputed), the device, the CuTe DSL install, the model geometry, or the step shape
+#: (requests / tokens per request)
 DECLINE_KINDS: Tuple[str, ...] = (
     "argument",
     "backend",
@@ -138,6 +140,15 @@ def _count_decline(name: str, value) -> Optional[Qwen35GdnDecline]:
     return None
 
 
+def _takes_ba_input(support_fn) -> bool:
+    """Whether a backend's support function has a ``ba_input`` parameter (or ``**kwargs``)."""
+    try:
+        parameters = inspect.signature(support_fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "ba_input" or p.kind == p.VAR_KEYWORD for p in parameters)
+
+
 def check_decline(
     device,
     geometry,
@@ -146,10 +157,11 @@ def check_decline(
     *,
     requests: Optional[int] = None,
     tokens_per_request: Optional[int] = None,
+    ba_input: bool = False,
 ) -> Optional[Qwen35GdnDecline]:
     """The one gate: ``None`` when ``backend`` serves ``form`` for this geometry on this device (and, when given, this
-    step shape), else the typed decline. Never raises; a backend support function that raises is reported as a
-    ``"backend"`` decline."""
+    step shape; with ``ba_input``, b and a precomputed), else the typed decline. Never raises; a backend support
+    function that raises is reported as a ``"backend"`` decline."""
     if not isinstance(geometry, Qwen35GdnGeometry):
         return Qwen35GdnDecline(
             "argument",
@@ -157,6 +169,10 @@ def check_decline(
         )
     if form not in FORMS:
         return Qwen35GdnDecline("form", f"form must be one of {FORMS}, got {form!r}")
+    if not isinstance(ba_input, bool):
+        return Qwen35GdnDecline(
+            "argument", f"ba_input must be a bool, got {ba_input!r}"
+        )
     for name, value in (
         ("requests", requests),
         ("tokens_per_request", tokens_per_request),
@@ -179,8 +195,21 @@ def check_decline(
         )
     if form == "decode":
         tokens_per_request = 1
+    if ba_input and not _takes_ba_input(entry.support_fn):
+        return Qwen35GdnDecline(
+            "form",
+            f"the {backend!r} backend does not take b and a precomputed (its support function has no ba_input "
+            "parameter)",
+        )
     try:
-        decline = entry.support_fn(device, geometry, form, requests, tokens_per_request)
+        if ba_input:
+            decline = entry.support_fn(
+                device, geometry, form, requests, tokens_per_request, ba_input=True
+            )
+        else:
+            decline = entry.support_fn(
+                device, geometry, form, requests, tokens_per_request
+            )
     except Exception as exc:  # noqa: BLE001 - the probe reports, never raises
         return Qwen35GdnDecline(
             "backend",
@@ -202,6 +231,7 @@ def unsupported_reason(
     *,
     requests: Optional[int] = None,
     tokens_per_request: Optional[int] = None,
+    ba_input: bool = False,
 ) -> Optional[str]:
     """Why ``backend`` does not serve this request (``None`` = served); the reason of :func:`check_decline`."""
     decline = check_decline(
@@ -211,6 +241,7 @@ def unsupported_reason(
         backend,
         requests=requests,
         tokens_per_request=tokens_per_request,
+        ba_input=ba_input,
     )
     return None if decline is None else decline.reason
 
@@ -223,6 +254,7 @@ def qwen_3_5_gdn_block_support(
     *,
     requests: Optional[int] = None,
     tokens_per_request: Optional[int] = None,
+    ba_input: bool = False,
 ) -> Qwen35GdnSupport:
     """See :func:`flashinfer.qwen_3_5_gdn_block.qwen_3_5_gdn_block_support` (the public, decorated entry)."""
     decline = check_decline(
@@ -232,6 +264,7 @@ def qwen_3_5_gdn_block_support(
         backend,
         requests=requests,
         tokens_per_request=tokens_per_request,
+        ba_input=ba_input,
     )
     return Qwen35GdnSupport(
         served=decline is None,
@@ -251,6 +284,7 @@ def require_served(
     *,
     requests: int,
     tokens_per_request: int,
+    ba_input: bool = False,
 ) -> None:
     """The plan-time gate: ``ValueError`` for a malformed argument, ``NotImplementedError`` naming what is not served."""
     decline = check_decline(
@@ -260,6 +294,7 @@ def require_served(
         backend,
         requests=requests,
         tokens_per_request=tokens_per_request,
+        ba_input=ba_input,
     )
     if decline is None:
         return

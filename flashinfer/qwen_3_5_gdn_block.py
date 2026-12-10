@@ -78,6 +78,7 @@ def qwen_3_5_gdn_block_support(
     *,
     requests: Optional[int] = None,
     tokens_per_request: Optional[int] = None,
+    ba_input: bool = False,
 ) -> "Qwen35GdnSupport":
     """Whether ``backend`` serves ``form`` of the block for this geometry on this device -- a serving stack's init-time
     dispatch predicate. Never raises.
@@ -94,6 +95,8 @@ def qwen_3_5_gdn_block_support(
         A registered backend name (``"frost"`` is built in).
     requests, tokens_per_request : Optional[int]
         The step shape, when the caller wants it judged too (``tokens_per_request`` is 1 for decode).
+    ba_input : bool
+        Whether the steps pass ``b`` and ``a`` precomputed (``ba``) instead of ``hidden`` and ``ba_weight``.
 
     Returns
     -------
@@ -111,6 +114,7 @@ def qwen_3_5_gdn_block_support(
         backend,
         requests=requests,
         tokens_per_request=tokens_per_request,
+        ba_input=ba_input,
     )
 
 
@@ -124,6 +128,7 @@ def prepare_qwen_3_5_gdn_block(
     tokens_per_request: int = 1,
     backend: str = "frost",
     param_dtypes=(torch.float32, torch.bfloat16, torch.bfloat16),
+    ba_input: bool = False,
 ) -> "Qwen35GdnPlan":
     """Build a plan for one step shape, outside CUDA-graph capture (not cached; the functional entries keep their own
     LRU). Pass it as ``plan=`` to the entry points, or call ``plan.run(**tensors)``.
@@ -143,6 +148,8 @@ def prepare_qwen_3_5_gdn_block(
     param_dtypes : tuple of torch.dtype
         The dtypes of ``(A_log, dt_bias, norm_weight)`` the steps will pass, each ``torch.float32`` or
         ``torch.bfloat16``.
+    ba_input : bool
+        The steps pass ``b`` and ``a`` precomputed (``ba``) instead of ``hidden`` and ``ba_weight``.
 
     Returns
     -------
@@ -160,6 +167,7 @@ def prepare_qwen_3_5_gdn_block(
         tokens_per_request=tokens_per_request,
         backend=backend,
         param_dtypes=param_dtypes,
+        ba_input=ba_input,
     )
 
 
@@ -167,8 +175,8 @@ def prepare_qwen_3_5_gdn_block(
 def qwen_3_5_gdn_block_decode(
     qkv: torch.Tensor,
     z: torch.Tensor,
-    hidden: torch.Tensor,
-    ba_weight: torch.Tensor,
+    hidden: Optional[torch.Tensor],
+    ba_weight: Optional[torch.Tensor],
     A_log: torch.Tensor,
     dt_bias: torch.Tensor,
     ssm_state: torch.Tensor,
@@ -183,6 +191,7 @@ def qwen_3_5_gdn_block_decode(
     out: Optional[torch.Tensor] = None,
     out_bf16: Optional[torch.Tensor] = None,
     plan: Optional["Qwen35GdnPlan"] = None,
+    ba: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """One decode step (one token per request) of the GDN block; updates ``conv_state`` and ``ssm_state`` in place.
 
@@ -197,10 +206,11 @@ def qwen_3_5_gdn_block_decode(
         row stride).
     z : torch.Tensor
         ``[rows, Hv, Dv]`` bf16, the output gate (heads contiguous, any 16-byte-multiple row stride).
-    hidden : torch.Tensor
-        ``[rows, d_model]`` bf16 contiguous, the normed layer input the BA projection reads.
-    ba_weight : torch.Tensor
-        ``[2 * Hv, d_model]`` bf16 contiguous: rows ``[0, Hv)`` give ``b``, rows ``[Hv, 2 Hv)`` give ``a``.
+    hidden : Optional[torch.Tensor]
+        ``[rows, d_model]`` bf16 contiguous, the normed layer input the BA projection reads; ``None`` with ``ba``.
+    ba_weight : Optional[torch.Tensor]
+        ``[2 * Hv, d_model]`` bf16 contiguous: rows ``[0, Hv)`` give ``b``, rows ``[Hv, 2 Hv)`` give ``a``; ``None``
+        with ``ba``.
     A_log, dt_bias : torch.Tensor
         ``[Hv]``, float32 or bfloat16.
     ssm_state : torch.Tensor
@@ -224,6 +234,10 @@ def qwen_3_5_gdn_block_decode(
         ``[rows, Hv, Dv]`` bf16 contiguous, to also receive the normed value before quantization.
     plan : Optional[Qwen35GdnPlan]
         A prepared plan; default: the cached plan of this shape.
+    ba : Optional[torch.Tensor]
+        ``[rows, 2 * Hv]`` bf16, ``b`` and ``a`` precomputed (columns ``[0, Hv)`` give ``b``, ``[Hv, 2 Hv)`` give
+        ``a``; columns contiguous, any 16-byte-multiple row stride), in place of ``hidden`` and ``ba_weight`` (pass
+        those as ``None``). Selects a plan built with ``ba_input=True``.
 
     Returns
     -------
@@ -250,6 +264,7 @@ def qwen_3_5_gdn_block_decode(
         out=out,
         out_bf16=out_bf16,
         plan=plan,
+        ba=ba,
     )
 
 

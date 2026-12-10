@@ -1,6 +1,10 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-r"""cutedsl: the Qwen 3.5 GDN decode step as one persistent, warp-specialized CuTe DSL kernel for SM100.
+r"""cutedsl: the Qwen 3.5 GDN decode step as one persistent, warp-specialized CuTe DSL kernel for SM100, in two
+variants: the BA-projection kernel (``cutedsl_gdn_kernel``, ``CuteDslGdn``) computes b and a from ``hidden`` and
+``ba_weight``; the ba-input kernel (``cutedsl_gdn_ba_input_kernel``, ``CuteDslGdnBaInput``) reads them precomputed from
+``ba`` ([rows, 2 num_heads_v] BF16). Both run the same code (``_gdn_cta``) apart from where b and a come from and how
+many compute warpgroups there are.
 
 Per token and V head (the block's semantics, ``README.md``): BA projection ``ba = hidden ba_weight^T`` (BF16), causal
 conv1d + SiLU of the q / k / v channels (conv state updated in place), q / k L2 norm (q times 1/sqrt(128)), the gated
@@ -9,7 +13,8 @@ E4M3 quantization; ``out_bf16`` optionally receives the BF16 normed value. A row
 outputs, no state read or written.
 
 Geometry: 16 K heads, head dims 128, conv kernel 4; ``num_heads_v`` = 16 R V heads with R = 2 (32 V heads,
-Qwen3.6-35B-A3B and Qwen4-35B-A3B) or R = 3 (48 V heads, Qwen3.8-27B); ``d_model`` any multiple of 256.
+Qwen3.6-35B-A3B and Qwen4-35B-A3B) or R = 3 (48 V heads, Qwen3.8-27B); the BA-projection kernel: ``d_model`` any
+multiple of 256.
 
 Work. A unit is one (token, V head) (units token-major: unit = token num_heads_v + head_v): the head's two state tiles
 (tile t = head_dim_v rows 64 t .. 64 t + 63 x 128 head_dim_qk, FP32, 32 KB), both run by the compute warpgroup. A claim
@@ -23,22 +28,25 @@ row count) are item claims. Each unit writes its own v history.
 Per unit the load warp brings into one input stage the unit's v, z, their conv weights and v history, and with the
 item's first unit (every unit of a unit claim) its q, k, weights and history; then the 2 state tiles into the state
 ring (tile t of unit c in ring slot 2 c + t). The BA warps compute the unit's b and a (the CTA's first unit without
-waiting for the load warp); the q/k helper convolves and normalizes q / k into the q/k ring; the v helper convolves v,
+waiting for the load warp); the ba-input kernel has no BA warps: the load warp also copies the token's row of ``ba``
+into the input stage, and the v helper reads the unit's b and a there. The q/k helper convolves and normalizes q / k into the q/k ring; the v helper convolves v,
 copies z and computes the gates into the operand ring, and runs the unit's gated RMSNorm + FP8 once its 128 core
 outputs are in the head ring.
 
-Warps (12, 384 threads, one CTA per SM):
+Warps (BA-projection kernel: 12, 384 threads; one CTA per SM):
   0      load: slot table, mbarrier inits, the bulk copies of each unit's inputs and tiles, CLC claims
   1      q/k helper: q / k conv + L2 norm into the q/k ring
   2      store: the tiles and the new conv history back to global memory (bulk copies), the q / k history tickets
   3      v helper: v conv, z, gates into the operand ring; gated RMSNorm + FP8 of each unit
   4-7    compute warpgroup: the delta rule on both tiles of every unit, in place
   8-11   BA warpgroup: the unit's b and a, BA warp w taking the 256-element steps w, w + 4, .. of d_model
+The ba-input kernel: warps 0-3 as above, then compute_warpgroups compute warpgroups: one, warps 4-7 as above (the
+default, 8 warps, 256 threads), or two, warps 4-11 (384 threads), each on half the rows of every tile.
 
 Rings (shared memory, mbarrier hand-offs):
   state    state_stages x 32 KB         load -state_full-> compute -state_written-> store -state_empty-> load
   input    input_stages x 6400 B        load -input_meta-> BA warps -ba_full-> v helper; load -input_full-> helpers
-                                        -input_written-> store -input_empty-> load
+           (ba-input: + the ba row)     -input_written-> store -input_empty-> load (ba-input: no input_meta, ba_full)
   operand  operand_stages (v, z, gates) v helper -operand_full-> compute, norm -operand_empty-> v helper
   q/k      qk_stages x 1 KB             q/k helper -qk_full-> compute (the item's units) -qk_empty-> q/k helper
   head     head_stages x 128 BF16       compute -head_full-> v helper -head_empty-> compute
@@ -99,29 +107,22 @@ CONV_DIM_FIRST, CONV_CHANNEL_LAST = 0, 1
 WARP_THREADS = 32
 WARPGROUP_THREADS = 128
 WARPS_PER_WARPGROUP = 4
-# one warpgroup runs every tile (two splitting each tile: no gain, measured)
-COMPUTE_WARPGROUPS = 1
 LOAD_WARP, QK_HELPER_WARP, STORE_WARP, V_HELPER_WARP = 0, 1, 2, 3
 FIRST_COMPUTE_WARP = 4
-FIRST_BA_WARP = FIRST_COMPUTE_WARP + COMPUTE_WARPGROUPS * WARPS_PER_WARPGROUP  # 8
-BA_WARPS = 4  # warps 8-11: BA warp w sums the d_model steps w, w + 4, ..
+# the BA-projection kernel: compute warps 4-7, BA warps 8-11 (BA warp w sums the d_model steps w, w + 4, ..)
+FIRST_BA_WARP = FIRST_COMPUTE_WARP + WARPS_PER_WARPGROUP  # 8
+BA_WARPS = 4
 CTA_THREADS = (FIRST_BA_WARP + BA_WARPS) * WARP_THREADS  # 384
-COMPUTE_THREADS = COMPUTE_WARPGROUPS * WARPGROUP_THREADS
 HELPER_THREADS = 2 * WARP_THREADS
-# every compute warpgroup works on every tile: warpgroup w on tile rows WARPGROUP_ROWS w .. + WARPGROUP_ROWS - 1.
-# compute thread: a row group of 8 threads owns ROWS_PER_GROUP rows; thread lane_in_group owns, per row, the 4 quads
-# head_dim_qk 32 j + 4 lane_in_group .. + 3 (j = 0..3): per quad and row group 128 contiguous bytes, so the tile's
-# 16-byte shared-memory loads and stores are conflict-free. Held row h of a thread is row
-# ROWS_PER_GROUP row_group + (permutation ^ h), permutation = (lane_in_group >> PERMUTATION_SHIFT) &
-# (ROWS_PER_GROUP - 1), so the row sums are a transposed butterfly.
+# compute thread: a row group of 8 threads owns rows_per_group rows of a tile (two compute warpgroups: warpgroup w the
+# rows 32 w .. 32 w + 31); thread lane_in_group owns, per row, the 4 quads head_dim_qk 32 j + 4 lane_in_group .. + 3
+# (j = 0..3): per quad and row group 128 contiguous bytes, so the tile's 16-byte shared-memory loads and stores are
+# conflict-free. Held row h of a thread is row rows_per_group row_group + (permutation ^ h), permutation =
+# (lane_in_group >> permutation_shift) & (rows_per_group - 1), so the row sums are a transposed butterfly.
 QUADS = 4
 QUAD_ELEMENTS = 4
 ROW_GROUP_THREADS = 8
 ROW_GROUPS = WARPGROUP_THREADS // ROW_GROUP_THREADS  # 16
-WARPGROUP_ROWS = TILE_ROWS // COMPUTE_WARPGROUPS
-ROWS_PER_GROUP = WARPGROUP_ROWS // ROW_GROUPS  # 4 (one warpgroup) or 2 (two)
-# 8 threads = 3 bits; 1 for 4 rows, 2 for 2 rows
-PERMUTATION_SHIFT = 3 - (ROWS_PER_GROUP.bit_length() - 1)
 NORM_OUTPUTS_PER_LANE = HEAD_DIM // WARP_THREADS  # 4
 BF16_BITS = 16
 BF16_HIGH_MASK = -65536
@@ -137,117 +138,46 @@ SLOT_TABLE_ENTRIES = MAX_TOKENS // WARP_THREADS
 BA_STEP_ELEMENTS = WARP_THREADS * 8  # hidden elements per GEMV step (8 per lane)
 TICKETS = MAX_TOKENS * NUM_HEADS_QK  # q / k history tickets, one per (token, qk head)
 
-# ---------------------------------------------------------------- globaltimer trace (trace builds only)
-# Stamps (ns) in an int64 tensor [row][role][kind][index] of shape (resident CTAs, *TRACE_SHAPE). row: the CTA (CTAs
-# past the resident count share the last row); index: the CTA's tile count for the TRACE_TILE_* kinds, its unit count
-# for the others (stamps with index >= TRACE_INDICES are dropped), the TRACE_MISC_* slot for TRACE_MISC; role: the
-# helper for the conv kinds, the BA warp (0 or 1) for the BA kinds, else 0.
-(
-    TRACE_TILE_WAIT,  # load warp: about to wait for state_empty
-    TRACE_TILE_ISSUE,  # load warp: state_empty passed, the tile's bulk copy next
-    TRACE_TILE_READY_WAIT,  # compute warpgroup: about to wait for state_full
-    TRACE_TILE_READY,  # compute warpgroup: state_full passed
-    TRACE_TILE_WRITTEN,  # compute warpgroup: tile written back, state_written arrived
-    TRACE_TILE_DONE,  # compute warpgroup: the tile's core outputs in the head ring
-    TRACE_TILE_STORE,  # store warp: state_written passed, the tile's bulk store next
-    TRACE_TILE_RELEASE,  # store warp: the tile's store has read the stage, state_empty arrived
-    TRACE_INPUT_ISSUE,  # load warp: input_empty passed, the unit's input copies next
-    TRACE_BA_START,  # BA warp: input_meta passed, dot products next
-    TRACE_BA_END,  # BA warp: partials written, ba_full arrived
-    TRACE_CONV_START,  # helper: its waits passed, conv next
-    TRACE_CONV_END,  # helper: qk_full / operand_full arrived
-    TRACE_NORM_START,  # v helper: head_full passed
-    TRACE_NORM_END,  # v helper: outputs stored, head and operand stages released
-    TRACE_MISC,
-) = range(16)
-TRACE_INDICES = 128
-TRACE_SHAPE = (2, 16, TRACE_INDICES)  # roles, kinds, indices
-TRACE_MISC_ENTRY, TRACE_MISC_LOAD_END, TRACE_MISC_STORE_END = 0, 1, 2
-TRACE_MISC_COMPUTE_END = 3  # + compute warpgroup
-TRACE_MISC_HELPER_END = 5  # + helper
-TRACE_MISC_BA_END = 7
+
+def rows_per_group(compute_warpgroups: int) -> int:
+    """Rows of a tile a row group holds: 4, or 2 when two compute warpgroups split each tile's rows."""
+    return TILE_ROWS // ROW_GROUPS // compute_warpgroups
 
 
-class Trace:
-    """Trace builds: the stamp tensor and this CTA's row; with enabled False every stamp compiles to nothing."""
-
-    def __init__(self, stamps, row, enabled: bool):
-        self.stamps = stamps
-        self.row = row
-        self.enabled = enabled
+def permutation_shift(rows: int) -> int:
+    """8 threads = 3 bits: 1 for 4 rows, 2 for 2 rows."""
+    return 3 - (rows.bit_length() - 1)
 
 
-@cute.jit
-def _stamp(trace: Trace, writer, role, kind: cutlass.Constexpr[int], index):
-    if cutlass.const_expr(trace.enabled):
-        stamps = trace.stamps
-        row = trace.row
-        if writer and index < TRACE_INDICES:
-            stamps[row, role, kind, index] = cute.arch.globaltimer()
+def cta_threads(ba_input: bool, compute_warpgroups: int) -> int:
+    """The BA-projection kernel: 384; the ba-input kernel: warps 0-3 and the compute warpgroups (256 or 384)."""
+    if not ba_input:
+        return CTA_THREADS
+    warps = FIRST_COMPUTE_WARP + compute_warpgroups * WARPS_PER_WARPGROUP
+    return warps * WARP_THREADS
 
 
-# ---------------------------------------------------------------- PTX helpers
-def _f32_asm(asm: str, args, loc=None, ip=None) -> Float32:
-    constraints = "=f," + ",".join(["f"] * len(args))
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Float32(a).ir_value(loc=loc, ip=ip) for a in args],
-            asm,
-            constraints,
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-        )
+def _ba_row_bytes(ba_input: bool, num_heads_v: int) -> int:
+    """Bytes of one token's row of ba (b and a of every V head, BF16) the ba-input kernel copies per unit."""
+    return 2 * num_heads_v * BF16_BYTES if ba_input else 0
+
+
+def first_ba_warp_of(ba_input: bool, compute_warpgroups: int) -> int:
+    """The first BA warp; the ba-input kernel has none: its warp count, an index no warp reaches."""
+    return (
+        cta_threads(ba_input, compute_warpgroups) // WARP_THREADS
+        if ba_input
+        else FIRST_BA_WARP
     )
 
 
-@dsl_user_op
-def fma_rn(a: Float32, b: Float32, c: Float32, *, loc=None, ip=None) -> Float32:
-    return _f32_asm("fma.rn.f32 $0, $1, $2, $3;", [a, b, c], loc, ip)
-
-
-@dsl_user_op
-def div_full(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
-    return _f32_asm("div.full.f32 $0, $1, $2;", [a, b], loc, ip)
-
-
-@dsl_user_op
-def sqrt_approx_ftz(a: Float32, *, loc=None, ip=None) -> Float32:
-    return _f32_asm("sqrt.approx.ftz.f32 $0, $1;", [a], loc, ip)
-
-
-@dsl_user_op
-def rcp_rn(a: Float32, *, loc=None, ip=None) -> Float32:
-    return _f32_asm("rcp.rn.f32 $0, $1;", [a], loc, ip)
-
-
-@dsl_user_op
-def rsqrt_approx(a: Float32, *, loc=None, ip=None) -> Float32:
-    return _f32_asm("rsqrt.approx.ftz.f32 $0, $1;", [a], loc, ip)
-
-
-@dsl_user_op
-def ex2_approx_ftz(x: Float32, *, loc=None, ip=None) -> Float32:
-    return _f32_asm("ex2.approx.ftz.f32 $0, $1;", [x], loc, ip)
-
-
-@dsl_user_op
-def lg2_approx_ftz(x: Float32, *, loc=None, ip=None) -> Float32:
-    return _f32_asm("lg2.approx.ftz.f32 $0, $1;", [x], loc, ip)
-
-
-@dsl_user_op
-def rcp_rn_fast_path(denominator: Float32, *, loc=None, ip=None) -> Float32:
-    """rcp.rn.f32 for 2^-126 <= denominator < 2^126 without the slow-path branch; the caller checks the range."""
-    return _f32_asm(
-        "{\n\t.reg .f32 r0, err;\n\trcp.approx.ftz.f32 r0, $1;\n"
-        "\tfma.rn.f32 err, $1, r0, 0fBF800000;\n\tneg.f32 err, err;\n"
-        "\tfma.rn.f32 $0, r0, err, r0;\n\t}",
-        [denominator],
-        loc,
-        ip,
-    )
+# ---------------------------------------------------------------- numeric helpers
+def _rcp_rn_fast_path(denominator):
+    """The value of rcp.rn.f32 for 2^-126 <= denominator < 2^126 without its slow-path branch (one Newton step on the
+    approximate reciprocal); the caller checks the range."""
+    approximate = cute.math.rcp(denominator, approx=True, ftz=True)
+    error = -cute.math.fma(denominator, approximate, Float32(-1.0))
+    return cute.math.fma(approximate, error, approximate)
 
 
 def _bf16_round(x):
@@ -257,7 +187,8 @@ def _bf16_round(x):
 
 @dsl_user_op
 def ticket_inc(address: Int64, limit: Int32, *, loc=None, ip=None) -> Int32:
-    """atom.acq_rel.gpu.global.inc.u32: the old value; the counter wraps to 0 after `limit`."""
+    """atom.acq_rel.gpu.global.inc.u32: the old value; the counter wraps to 0 after `limit`. Inline PTX because
+    CuTe DSL's atomics (cute.arch.atomic_*) have no wrapping increment."""
     return Int32(
         llvm.inline_asm(
             T.i32(),
@@ -278,10 +209,11 @@ class RingBarriers:
     """mbarriers of the rings, one Int64 array; regions() gives the layout and arrival counts.
     state_full / input_full: 1 (the load warp's arrive.expect_tx) + the bytes of the stage's copies;
     state_written: the compute threads; state_empty / input_empty: 1 (store warp);
-    input_meta: 1 (load warp, once the stage's unit is written); ba_full: the 128 BA threads;
-    input_written: the 64 helper lanes; operand_full: the v helper's 32 lanes; operand_empty: the compute threads
-    and the v helper's 32 lanes after the unit's norm; qk_full: the q/k helper's 32 lanes; qk_empty: the compute
-    threads; head_full: the compute threads; head_empty: the v helper's 32 lanes; clc_full: 1 + the 16-B response."""
+    input_meta: 1 (load warp, once the stage's unit is written); ba_full: the 128 BA threads (both: none in the
+    ba-input kernel); input_written: the 64 helper lanes; operand_full: the v helper's 32 lanes; operand_empty: the
+    compute threads and the v helper's 32 lanes after the unit's norm; qk_full: the q/k helper's 32 lanes; qk_empty:
+    the compute threads; head_full: the compute threads; head_empty: the v helper's 32 lanes; clc_full: 1 + the 16-B
+    response."""
 
     # __init__ sets these by name from regions(): each is the address of the region's first mbarrier
     state_full: cute.Pointer
@@ -300,43 +232,48 @@ class RingBarriers:
     head_empty: cute.Pointer
     clc_full: cute.Pointer
 
-    def __init__(self, barrier_array, stages):
+    def __init__(self, barrier_array, variant):
         first = 0
-        for name, size, _ in RingBarriers.regions(*stages):
+        for name, size, _ in RingBarriers.regions(variant):
             setattr(self, name, barrier_array + first)
             first += size
 
     @staticmethod
-    def regions(state_stages, input_stages, operand_stages, qk_stages, head_stages):
+    def regions(variant):
+        """variant: ((state, input, operand, q/k, head stages), ba_input, compute_warpgroups)."""
+        stages, ba_input, compute_warpgroups = variant
+        state_stages, input_stages, operand_stages, qk_stages, head_stages = stages
+        compute_threads = compute_warpgroups * WARPGROUP_THREADS
+        ba_stages = 0 if ba_input else input_stages
         return [
             ("state_full", state_stages, 1),
-            ("state_written", state_stages, COMPUTE_THREADS),
+            ("state_written", state_stages, compute_threads),
             ("state_empty", state_stages, 1),
             ("input_full", input_stages, 1),
-            ("input_meta", input_stages, 1),
-            ("ba_full", input_stages, BA_WARPS * WARP_THREADS),
+            ("input_meta", ba_stages, 1),
+            ("ba_full", ba_stages, BA_WARPS * WARP_THREADS),
             ("input_written", input_stages, HELPER_THREADS),
             ("input_empty", input_stages, 1),
             ("operand_full", operand_stages, WARP_THREADS),
-            ("operand_empty", operand_stages, COMPUTE_THREADS + WARP_THREADS),
+            ("operand_empty", operand_stages, compute_threads + WARP_THREADS),
             ("qk_full", qk_stages, WARP_THREADS),
-            ("qk_empty", qk_stages, COMPUTE_THREADS),
-            ("head_full", head_stages, COMPUTE_THREADS),
+            ("qk_empty", qk_stages, compute_threads),
+            ("head_full", head_stages, compute_threads),
             ("head_empty", head_stages, WARP_THREADS),
             ("clc_full", 1, 1),
         ]
 
     @staticmethod
-    def count(*stages):
-        return sum(size for _, size, _ in RingBarriers.regions(*stages))
+    def count(variant):
+        return sum(size for _, size, _ in RingBarriers.regions(variant))
 
     @staticmethod
-    def init_rounds(*stages):
+    def init_rounds(variant):
         """Lane-parallel mbarrier.init: round r inits barriers 32 r + lane; per round (first index, full round,
         arrival count at the first index, [(index, new count)] where the count changes inside the round)."""
         changes = []
         first = 0
-        for _, size, arrivals in RingBarriers.regions(*stages):
+        for _, size, arrivals in RingBarriers.regions(variant):
             if size > 0 and (not changes or changes[-1][1] != arrivals):
                 changes.append((first, arrivals))
             first += size
@@ -360,7 +297,7 @@ class RingBarriers:
         return rounds
 
 
-# ---------------------------------------------------------------- kernel
+# ---------------------------------------------------------------- kernels
 @cute.kernel
 def cutedsl_gdn_kernel(
     qkv: cute.Tensor,  # [rows, conv_dim] BF16, row-strided
@@ -378,7 +315,6 @@ def cutedsl_gdn_kernel(
     out: cute.Tensor,  # flat [rows * num_heads_v * 128] FP8 E4M3
     out_bf16: cute.Tensor,  # flat [rows * num_heads_v * 128] BF16 (unused unless write_bf16)
     tickets: cute.Tensor,  # [TICKETS] int32 q / k history tickets, all 0 between launches
-    trace_stamps: cute.Tensor,  # (resident CTAs, *TRACE_SHAPE) int64 globaltimer stamps (unused unless trace)
     eps: Float32,
     num_tokens: Int32,
     item_claims: Int32,  # claims 0 .. item_claims - 1 take a whole item (R units), the rest one unit each
@@ -397,17 +333,173 @@ def cutedsl_gdn_kernel(
     store_groups: cutlass.Constexpr[int],
     resident_ctas: cutlass.Constexpr[int],
     static_units: cutlass.Constexpr[int],
-    trace_enabled: cutlass.Constexpr[bool],
 ):
+    """The BA-projection kernel: b and a from hidden and ba_weight (the BA warps)."""
+    _gdn_cta(
+        qkv,
+        z,
+        hidden,
+        ba_weight,
+        None,
+        conv_state,
+        conv_weight,
+        ssm_state,
+        indices,
+        A_log,
+        dt_bias,
+        norm_weight,
+        out_scale,
+        out,
+        out_bf16,
+        tickets,
+        eps,
+        num_tokens,
+        item_claims,
+        num_heads_v,
+        d_model,
+        conv_layout,
+        conv_slot_stride,
+        conv_tap_stride,
+        state_slot_stride,
+        write_bf16,
+        state_stages,
+        input_stages,
+        operand_stages,
+        qk_stages,
+        head_stages,
+        store_groups,
+        resident_ctas,
+        static_units,
+        False,
+        1,
+    )
+
+
+@cute.kernel
+def cutedsl_gdn_ba_input_kernel(
+    qkv: cute.Tensor,  # [rows, conv_dim] BF16, row-strided
+    z: cute.Tensor,  # [rows, num_heads_v * 128] BF16, row-strided
+    ba: cute.Tensor,  # [rows, 2 num_heads_v] BF16, row-strided: b, then a
+    conv_state: cute.Tensor,
+    conv_weight: cute.Tensor,
+    ssm_state: cute.Tensor,
+    indices: cute.Tensor,
+    A_log: cute.Tensor,
+    dt_bias: cute.Tensor,
+    norm_weight: cute.Tensor,
+    out_scale: cute.Tensor,
+    out: cute.Tensor,
+    out_bf16: cute.Tensor,
+    tickets: cute.Tensor,
+    eps: Float32,
+    num_tokens: Int32,
+    item_claims: Int32,
+    num_heads_v: cutlass.Constexpr[int],
+    conv_layout: cutlass.Constexpr[int],
+    conv_slot_stride: cutlass.Constexpr[int],
+    conv_tap_stride: cutlass.Constexpr[int],
+    state_slot_stride: cutlass.Constexpr[int],
+    write_bf16: cutlass.Constexpr[bool],
+    state_stages: cutlass.Constexpr[int],
+    input_stages: cutlass.Constexpr[int],
+    operand_stages: cutlass.Constexpr[int],
+    qk_stages: cutlass.Constexpr[int],
+    head_stages: cutlass.Constexpr[int],
+    store_groups: cutlass.Constexpr[int],
+    resident_ctas: cutlass.Constexpr[int],
+    static_units: cutlass.Constexpr[int],
+    compute_warpgroups: cutlass.Constexpr[int],
+):
+    """The ba-input kernel: b and a read from `ba` (the load warp copies the unit's token row); no BA warps."""
+    _gdn_cta(
+        qkv,
+        z,
+        None,
+        None,
+        ba,
+        conv_state,
+        conv_weight,
+        ssm_state,
+        indices,
+        A_log,
+        dt_bias,
+        norm_weight,
+        out_scale,
+        out,
+        out_bf16,
+        tickets,
+        eps,
+        num_tokens,
+        item_claims,
+        num_heads_v,
+        0,
+        conv_layout,
+        conv_slot_stride,
+        conv_tap_stride,
+        state_slot_stride,
+        write_bf16,
+        state_stages,
+        input_stages,
+        operand_stages,
+        qk_stages,
+        head_stages,
+        store_groups,
+        resident_ctas,
+        static_units,
+        True,
+        compute_warpgroups,
+    )
+
+
+@cute.jit
+def _gdn_cta(
+    qkv,
+    z,
+    hidden,
+    ba_weight,
+    ba,
+    conv_state,
+    conv_weight,
+    ssm_state,
+    indices,
+    A_log,
+    dt_bias,
+    norm_weight,
+    out_scale,
+    out,
+    out_bf16,
+    tickets,
+    eps,
+    num_tokens,
+    item_claims,
+    num_heads_v: cutlass.Constexpr[int],
+    d_model: cutlass.Constexpr[int],
+    conv_layout: cutlass.Constexpr[int],
+    conv_slot_stride: cutlass.Constexpr[int],
+    conv_tap_stride: cutlass.Constexpr[int],
+    state_slot_stride: cutlass.Constexpr[int],
+    write_bf16: cutlass.Constexpr[bool],
+    state_stages: cutlass.Constexpr[int],
+    input_stages: cutlass.Constexpr[int],
+    operand_stages: cutlass.Constexpr[int],
+    qk_stages: cutlass.Constexpr[int],
+    head_stages: cutlass.Constexpr[int],
+    store_groups: cutlass.Constexpr[int],
+    resident_ctas: cutlass.Constexpr[int],
+    static_units: cutlass.Constexpr[int],
+    ba_input: cutlass.Constexpr[bool],
+    compute_warpgroups: cutlass.Constexpr[int],
+):
+    """One CTA of either kernel: shared memory, mbarriers, and the warp roles."""
     num_units = num_tokens * num_heads_v
     stages = (state_stages, input_stages, operand_stages, qk_stages, head_stages)
+    variant = (stages, ba_input, compute_warpgroups)
+    threads = cta_threads(ba_input, compute_warpgroups)
+    # the BA-projection kernel's BA warps; none in the ba-input kernel (no warp reaches this index)
+    first_ba_warp = first_ba_warp_of(ba_input, compute_warpgroups)
     tid, _, _ = cute.arch.thread_idx()
     warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     cta, _, _ = cute.arch.block_idx()
-    trace = Trace(
-        trace_stamps, cta if cta < resident_ctas else resident_ctas - 1, trace_enabled
-    )
-    _stamp(trace, tid == 0, 0, TRACE_MISC, TRACE_MISC_ENTRY)
 
     smem = cutlass.memory.SmemAllocator()
     state_ring = smem.allocate_tensor(
@@ -443,12 +535,22 @@ def cutedsl_gdn_kernel(
     input_z = smem.allocate_tensor(
         BFloat16, cute.make_layout((input_stages, HEAD_DIM), stride=(HEAD_DIM, 1)), 128
     )
-    # BA partials of the unit: [stage][BA warp][b, a], FP32
-    input_ba = smem.allocate_tensor(
-        Float32,
-        cute.make_layout((input_stages, BA_WARPS, 2), stride=(2 * BA_WARPS, 2, 1)),
-        16,
-    )
+    if cutlass.const_expr(ba_input):
+        # the unit's token's row of ba: [stage][b (num_heads_v), then a (num_heads_v)], BF16
+        input_ba = smem.allocate_tensor(
+            BFloat16,
+            cute.make_layout(
+                (input_stages, 2 * num_heads_v), stride=(2 * num_heads_v, 1)
+            ),
+            16,
+        )
+    else:
+        # BA partials of the unit: [stage][BA warp][b, a], FP32
+        input_ba = smem.allocate_tensor(
+            Float32,
+            cute.make_layout((input_stages, BA_WARPS, 2), stride=(2 * BA_WARPS, 2, 1)),
+            16,
+        )
     input_unit = smem.allocate_tensor(Int32, cute.make_layout(input_stages), 16)
     input_slot = smem.allocate_tensor(Int32, cute.make_layout(input_stages), 16)
     operand_v = smem.allocate_tensor(
@@ -475,9 +577,9 @@ def cutedsl_gdn_kernel(
         Int32, cute.make_layout(CLC_RESPONSE_BYTES // 4), CLC_RESPONSE_BYTES
     )
     barrier_array = smem.allocate_array(
-        Int64, RingBarriers.count(*stages), byte_alignment=8
+        Int64, RingBarriers.count(variant), byte_alignment=8
     )
-    barriers = RingBarriers(barrier_array, stages)
+    barriers = RingBarriers(barrier_array, variant)
 
     if warp == LOAD_WARP:
         lane = cute.arch.lane_idx()
@@ -485,15 +587,14 @@ def cutedsl_gdn_kernel(
         for entry in cutlass.range_constexpr(SLOT_TABLE_ENTRIES):
             token = entry * WARP_THREADS + lane
             slot_table[entry] = indices[token if token < num_tokens else num_tokens - 1]
-        _init_barriers(barrier_array, lane, stages)
+        _init_barriers(barrier_array, lane, variant)
         cute.arch.mbarrier_init_fence()
         cute.arch.sync_warp()
-        cute.arch.barrier_arrive(
-            barrier_id=0, number_of_threads=CTA_THREADS, aligned=False
-        )
+        cute.arch.barrier_arrive(barrier_id=0, number_of_threads=threads, aligned=False)
         _load_warp(
             qkv,
             z,
+            ba,
             conv_state,
             conv_weight,
             ssm_state,
@@ -502,6 +603,7 @@ def cutedsl_gdn_kernel(
             input_conv_state,
             input_conv_weight,
             input_z,
+            input_ba,
             input_unit,
             input_slot,
             clc_response,
@@ -519,11 +621,10 @@ def cutedsl_gdn_kernel(
             resident_ctas,
             static_units,
             item_claims,
-            trace,
+            ba_input,
         )
-        _stamp(trace, lane == 0, 0, TRACE_MISC, TRACE_MISC_LOAD_END)
     else:
-        cute.arch.barrier(barrier_id=0, number_of_threads=CTA_THREADS)
+        cute.arch.barrier(barrier_id=0, number_of_threads=threads)
         if warp == STORE_WARP:
             _store_warp(
                 conv_state,
@@ -543,35 +644,24 @@ def cutedsl_gdn_kernel(
                 input_stages,
                 store_groups,
                 item_claims,
-                trace,
             )
-            _stamp(
-                trace, cute.arch.lane_idx() == 0, 0, TRACE_MISC, TRACE_MISC_STORE_END
-            )
-        elif warp >= FIRST_BA_WARP:
-            _ba_warp(
-                warp - FIRST_BA_WARP,
-                hidden,
-                ba_weight,
-                input_unit,
-                input_ba,
-                barriers,
-                cta,
-                item_claims,
-                num_heads_v,
-                d_model,
-                input_stages,
-                resident_ctas,
-                static_units,
-                trace,
-            )
-            _stamp(
-                trace,
-                tid == FIRST_BA_WARP * WARP_THREADS,
-                0,
-                TRACE_MISC,
-                TRACE_MISC_BA_END,
-            )
+        elif warp >= first_ba_warp:
+            if cutlass.const_expr(not ba_input):
+                _ba_warp(
+                    warp - FIRST_BA_WARP,
+                    hidden,
+                    ba_weight,
+                    input_unit,
+                    input_ba,
+                    barriers,
+                    cta,
+                    item_claims,
+                    num_heads_v,
+                    d_model,
+                    input_stages,
+                    resident_ctas,
+                    static_units,
+                )
         elif warp == QK_HELPER_WARP:
             _qk_helper_warp(
                 input_qkv,
@@ -585,10 +675,6 @@ def cutedsl_gdn_kernel(
                 input_stages,
                 qk_stages,
                 item_claims,
-                trace,
-            )
-            _stamp(
-                trace, cute.arch.lane_idx() == 0, 0, TRACE_MISC, TRACE_MISC_HELPER_END
             )
         elif warp == V_HELPER_WARP:
             _v_helper_warp(
@@ -619,14 +705,7 @@ def cutedsl_gdn_kernel(
                 input_stages,
                 operand_stages,
                 head_stages,
-                trace,
-            )
-            _stamp(
-                trace,
-                cute.arch.lane_idx() == 0,
-                0,
-                TRACE_MISC,
-                TRACE_MISC_HELPER_END + 1,
+                ba_input,
             )
         else:
             _compute_warpgroup(
@@ -645,22 +724,14 @@ def cutedsl_gdn_kernel(
                 qk_stages,
                 head_stages,
                 item_claims,
-                trace,
-            )
-            _stamp(
-                trace,
-                tid % WARPGROUP_THREADS == 0,
-                0,
-                TRACE_MISC,
-                TRACE_MISC_COMPUTE_END
-                + (warp - FIRST_COMPUTE_WARP) // WARPS_PER_WARPGROUP,
+                compute_warpgroups,
             )
 
 
 @cute.jit
-def _init_barriers(barrier_array, lane, stages: cutlass.Constexpr):
-    rounds = RingBarriers.init_rounds(*stages)
-    total = RingBarriers.count(*stages)
+def _init_barriers(barrier_array, lane, variant: cutlass.Constexpr):
+    rounds = RingBarriers.init_rounds(variant)
+    total = RingBarriers.count(variant)
     for r in cutlass.range_constexpr(len(rounds)):
         round_first, full_round, start_arrivals, changes = rounds[r]
         index = round_first + lane
@@ -694,12 +765,14 @@ def _unit_head(unit, num_heads_v: cutlass.Constexpr[int]):
 def _load_unit_inputs(
     qkv,
     z,
+    ba,
     conv_state,
     conv_weight,
     input_qkv,
     input_conv_state,
     input_conv_weight,
     input_z,
+    input_ba,
     input_unit,
     input_slot,
     barriers: RingBarriers,
@@ -712,19 +785,19 @@ def _load_unit_inputs(
     conv_slot_stride: cutlass.Constexpr[int],
     conv_tap_stride: cutlass.Constexpr[int],
     input_stages: cutlass.Constexpr[int],
-    trace: Trace,
+    ba_input: cutlass.Constexpr[bool],
 ):
     """Load warp: the inputs of unit `unit` into input stage unit_count % input_stages (its item's q / k channels only
-    if with_qk); returns the unit's slot. The unit number is published (input_meta, so the BA warps start) before the
-    slot lookup."""
+    if with_qk; the ba-input kernel: also the token's row of ba); returns the unit's slot. The unit number is
+    published (input_meta, so the BA warps start) before the slot lookup."""
     stage = unit_count % input_stages
     cute.arch.mbarrier_wait(
         barriers.input_empty + stage, ((unit_count // input_stages) % 2) ^ 1
     )
-    _stamp(trace, cute.arch.lane_idx() == 0, 0, TRACE_INPUT_ISSUE, unit_count)
     with cute.arch.elect_one():
         input_unit[stage] = unit
-        cute.arch.mbarrier_arrive(barriers.input_meta + stage)
+        if cutlass.const_expr(not ba_input):
+            cute.arch.mbarrier_arrive(barriers.input_meta + stage)
     token, head_v = _unit_head(unit, num_heads_v)
     slot = _slot_of(slot_table, token)
     live = slot > 0
@@ -739,7 +812,9 @@ def _load_unit_inputs(
         )
         cute.arch.mbarrier_arrive_and_expect_tx(
             input_full,
-            Int32(2 * ROW_BYTES + HEAD_WEIGHT_BYTES)
+            Int32(
+                2 * ROW_BYTES + HEAD_WEIGHT_BYTES + _ba_row_bytes(ba_input, num_heads_v)
+            )
             + (Int32(HEAD_CONV_BYTES) if live else 0)
             + (qk_bytes if with_qk else 0),
         )
@@ -775,6 +850,13 @@ def _load_unit_inputs(
             input_full,
             ROW_BYTES,
         )
+        if cutlass.const_expr(ba_input):
+            prims.cp_async_bulk_shared_cluster_global(
+                input_ba[stage, None].iterator,
+                ba[token, None].iterator,
+                input_full,
+                _ba_row_bytes(ba_input, num_heads_v),
+            )
         prims.cp_async_bulk_shared_cluster_global(
             weight_destination + 2 * HEAD_DIM * CONV_WIDTH,
             weight_base + v_channel * CONV_WIDTH,
@@ -841,7 +923,6 @@ def _load_unit_tiles(
     head_v,
     state_slot_stride: cutlass.Constexpr[int],
     state_stages: cutlass.Constexpr[int],
-    trace: Trace,
 ):
     """Load warp: the unit's 2 state tiles, in ring order; a padding slot loads nothing (plain arrive)."""
     live = slot > 0
@@ -850,15 +931,12 @@ def _load_unit_tiles(
         + Int64(slot if live else 0) * state_slot_stride
         + head_v * HEAD_STATE_ELEMENTS
     )
-    lane = cute.arch.lane_idx()
     for tile in cutlass.range_constexpr(TILES_PER_UNIT):
         tile_count = unit_count * TILES_PER_UNIT + tile
         stage = tile_count % state_stages
-        _stamp(trace, lane == 0, 0, TRACE_TILE_WAIT, tile_count)
         cute.arch.mbarrier_wait(
             barriers.state_empty + stage, ((tile_count // state_stages) % 2) ^ 1
         )
-        _stamp(trace, lane == 0, 0, TRACE_TILE_ISSUE, tile_count)
         with cute.arch.elect_one():
             state_full = barriers.state_full + stage
             if live:
@@ -909,6 +987,7 @@ def _claimed_unit(
 def _load_warp(
     qkv,
     z,
+    ba,
     conv_state,
     conv_weight,
     ssm_state,
@@ -917,6 +996,7 @@ def _load_warp(
     input_conv_state,
     input_conv_weight,
     input_z,
+    input_ba,
     input_unit,
     input_slot,
     clc_response,
@@ -934,7 +1014,7 @@ def _load_warp(
     resident_ctas: cutlass.Constexpr[int],
     static_units: cutlass.Constexpr[int],
     item_claims,
-    trace: Trace,
+    ba_input: cutlass.Constexpr[bool],
 ):
     """Load warp: per claim (claims below item_claims: the R units of one item, its q / k inputs with the first;
     the rest: one unit with its item's q / k inputs), each unit's inputs then its 2 tiles; claims past the static ones
@@ -961,12 +1041,14 @@ def _load_warp(
             slot = _load_unit_inputs(
                 qkv,
                 z,
+                ba,
                 conv_state,
                 conv_weight,
                 input_qkv,
                 input_conv_state,
                 input_conv_weight,
                 input_z,
+                input_ba,
                 input_unit,
                 input_slot,
                 barriers,
@@ -979,7 +1061,7 @@ def _load_warp(
                 conv_slot_stride,
                 conv_tap_stride,
                 input_stages,
-                trace,
+                ba_input,
             )
             if position == 0 and query:
                 with cute.arch.elect_one():
@@ -999,7 +1081,6 @@ def _load_warp(
                 head_v,
                 state_slot_stride,
                 state_stages,
-                trace,
             )
             unit_count = unit_count + 1
         next_claim = claim + resident_ctas
@@ -1021,7 +1102,8 @@ def _load_warp(
     )
     with cute.arch.elect_one():
         input_unit[stage] = -1
-        cute.arch.mbarrier_arrive(barriers.input_meta + stage)
+        if cutlass.const_expr(not ba_input):
+            cute.arch.mbarrier_arrive(barriers.input_meta + stage)
         cute.arch.mbarrier_arrive(barriers.input_full + stage)
 
 
@@ -1111,7 +1193,6 @@ def _ba_warp(
     input_stages: cutlass.Constexpr[int],
     resident_ctas: cutlass.Constexpr[int],
     static_units: cutlass.Constexpr[int],
-    trace: Trace,
 ):
     """BA warp `ba_index` (0-3): per unit, its partials of b and a into the unit's input stage; then all 128 BA
     threads arrive on ba_full (the v helper sums the 4 partials in warp order). The CTA's first unit follows from the
@@ -1129,9 +1210,6 @@ def _ba_warp(
     while unit >= 0:
         stage = unit_count % input_stages
         token, head_v = _unit_head(unit, num_heads_v)
-        _stamp(
-            trace, lane == 0 and ba_index < 2, ba_index & 1, TRACE_BA_START, unit_count
-        )
         partial_b, partial_a = _ba_partials(
             hidden, ba_weight, token, head_v, ba_index, lane, num_heads_v, d_model
         )
@@ -1139,9 +1217,6 @@ def _ba_warp(
             input_ba[stage, ba_index, 0] = partial_b
             input_ba[stage, ba_index, 1] = partial_a
         cute.arch.mbarrier_arrive(barriers.ba_full + stage)
-        _stamp(
-            trace, lane == 0 and ba_index < 2, ba_index & 1, TRACE_BA_END, unit_count
-        )
         unit_count = unit_count + 1
         stage = unit_count % input_stages
         cute.arch.mbarrier_wait(
@@ -1201,7 +1276,6 @@ def _store_warp(
     input_stages: cutlass.Constexpr[int],
     store_groups: cutlass.Constexpr[int],
     item_claims,
-    trace: Trace,
 ):
     """Store warp: per tile in ring order, wait state_written, bulk-store the tile (its own bulk group), then release
     the stage store_groups groups later once its store has read shared memory; a unit's first bulk group also holds
@@ -1288,7 +1362,6 @@ def _store_warp(
                                 conv_slot_stride,
                                 conv_tap_stride,
                             )
-            _stamp(trace, lane == 0, 0, TRACE_TILE_STORE, tile_count)
             if live:
                 with cute.arch.elect_one():
                     prims.cp_async_bulk_global_shared_cta(
@@ -1310,7 +1383,6 @@ def _store_warp(
                             barriers.input_empty
                             + ((released // TILES_PER_UNIT) % input_stages)
                         )
-                _stamp(trace, lane == 0, 0, TRACE_TILE_RELEASE, released)
         unit_count = unit_count + 1
         stage = unit_count % input_stages
         cute.arch.mbarrier_wait(
@@ -1418,16 +1490,16 @@ def _conv_block(
             * Float32(inputs[channel])
         )
         conv_sum[channel] = channel_sum
-        denominator[channel] = Float32(1.0) + ex2_approx_ftz(
-            -channel_sum * Float32(LOG2_E)
+        denominator[channel] = Float32(1.0) + cute.math.exp2(
+            -channel_sum * Float32(LOG2_E), approx=True, ftz=True
         )
-        reciprocal[channel] = rcp_rn_fast_path(denominator[channel])
+        reciprocal[channel] = _rcp_rn_fast_path(denominator[channel])
         out_of_range = (
             out_of_range if denominator[channel] < Float32(RCP_FAST_LIMIT) else Int32(1)
         )
     if out_of_range != 0:
         for channel in cutlass.range_constexpr(CHANNELS_PER_LANE):
-            reciprocal[channel] = rcp_rn(denominator[channel])
+            reciprocal[channel] = cute.math.rcp(denominator[channel])
     silu = cute.make_rmem_tensor(cute.make_layout(CHANNELS_PER_LANE), Float32)
     new_state = cute.make_rmem_tensor(
         cute.make_layout(CHANNELS_PER_LANE * CONV_STATE_LEN), BFloat16
@@ -1468,13 +1540,21 @@ def _conv_block(
 def _gates(a, b, A_log, dt_bias):
     """alpha = exp(-exp(A_log) softplus(a + dt_bias)) (softplus threshold 20), beta = sigmoid(b)."""
     dt = a + dt_bias
-    softplus_value = lg2_approx_ftz(
-        Float32(1.0) + ex2_approx_ftz(dt * Float32(LOG2_E))
+    softplus_value = cute.math.log2(
+        Float32(1.0) + cute.math.exp2(dt * Float32(LOG2_E), approx=True, ftz=True),
+        approx=True,
+        ftz=True,
     ) * Float32(1.0 / LOG2_E)
     softplus_dt = softplus_value if dt <= Float32(SOFTPLUS_THRESHOLD) else dt
-    decay = ex2_approx_ftz(A_log * Float32(LOG2_E))
-    alpha = ex2_approx_ftz(-decay * softplus_dt * Float32(LOG2_E))
-    beta = div_full(Float32(1.0), Float32(1.0) + ex2_approx_ftz(-b * Float32(LOG2_E)))
+    decay = cute.math.exp2(A_log * Float32(LOG2_E), approx=True, ftz=True)
+    alpha = cute.math.exp2(
+        -decay * softplus_dt * Float32(LOG2_E), approx=True, ftz=True
+    )
+    beta = cute.math.div(
+        Float32(1.0),
+        Float32(1.0) + cute.math.exp2(-b * Float32(LOG2_E), approx=True, ftz=True),
+        full=True,
+    )
     return alpha, beta
 
 
@@ -1509,21 +1589,28 @@ def _gated_norm_fp8(
     z_values = cute.make_rmem_tensor(cute.make_layout(NORM_OUTPUTS_PER_LANE), Float32)
     _unpack_bf16_words(core_words, values)
     _unpack_bf16_words(z_words, z_values)
-    sum_of_squares = fma_rn(values[0], values[0], values[1] * values[1])
+    sum_of_squares = cute.math.fma(values[0], values[0], values[1] * values[1])
     for element in cutlass.range_constexpr(2, NORM_OUTPUTS_PER_LANE):
-        sum_of_squares = fma_rn(values[element], values[element], sum_of_squares)
+        sum_of_squares = cute.math.fma(values[element], values[element], sum_of_squares)
     for offset in [16, 8, 4, 2, 1]:
         sum_of_squares = sum_of_squares + cute.arch.shuffle_sync_bfly(
             sum_of_squares, offset=offset
         )
-    mean_square = div_full(sum_of_squares, Float32(HEAD_DIM))
-    inverse_rms = div_full(Float32(1.0), sqrt_approx_ftz(mean_square + eps))
+    mean_square = cute.math.div(sum_of_squares, Float32(HEAD_DIM), full=True)
+    inverse_rms = cute.math.div(
+        Float32(1.0),
+        cute.math.sqrt(mean_square + eps, approx=True, ftz=True),
+        full=True,
+    )
     normalized = cute.make_rmem_tensor(cute.make_layout(NORM_OUTPUTS_PER_LANE), Float32)
     for element in cutlass.range_constexpr(NORM_OUTPUTS_PER_LANE):
         z_value = z_values[element]
         silu_z = (
-            div_full(
-                Float32(1.0), ex2_approx_ftz(z_value * Float32(-LOG2_E)) + Float32(1.0)
+            cute.math.div(
+                Float32(1.0),
+                cute.math.exp2(z_value * Float32(-LOG2_E), approx=True, ftz=True)
+                + Float32(1.0),
+                full=True,
             )
             * z_value
         )
@@ -1563,7 +1650,6 @@ def _qk_helper_warp(
     input_stages: cutlass.Constexpr[int],
     qk_stages: cutlass.Constexpr[int],
     item_claims,
-    trace: Trace,
 ):
     """q/k helper (warp 1), per unit that starts an item in this CTA (an item claim's first unit, every one-unit
     claim): conv + SiLU of the item's q (lanes 0-15) and k (lanes 16-31) channels (new history written back in place),
@@ -1584,7 +1670,6 @@ def _qk_helper_warp(
             cute.arch.mbarrier_wait(
                 barriers.qk_empty + qk_stage, ((item_count // qk_stages) % 2) ^ 1
             )
-            _stamp(trace, lane == 0, 0, TRACE_CONV_START, unit_count)
             conv_out = _conv_block(
                 input_qkv, input_conv_state, input_conv_weight, stage, lane, conv_layout
             )
@@ -1592,7 +1677,6 @@ def _qk_helper_warp(
             cute.arch.mbarrier_arrive(barriers.input_written + stage)
             _qk_normalize(conv_out, qk_ring, qk_stage, lane)
             cute.arch.mbarrier_arrive(barriers.qk_full + qk_stage)
-            _stamp(trace, lane == 0, 0, TRACE_CONV_END, unit_count)
             item_count = item_count + 1
         unit_count = unit_count + 1
         stage = unit_count % input_stages
@@ -1613,7 +1697,9 @@ def _qk_normalize(conv_out, qk_ring, qk_stage, lane):
         sum_of_squares += values[element] * values[element]
     for offset in [8, 4, 2, 1]:
         sum_of_squares += cute.arch.shuffle_sync_bfly(sum_of_squares, offset=offset)
-    inverse_norm = rsqrt_approx(sum_of_squares + Float32(L2_NORM_EPS))
+    inverse_norm = cute.math.rsqrt(
+        sum_of_squares + Float32(L2_NORM_EPS), approx=True, ftz=True
+    )
     if lane < 16:
         inverse_norm = inverse_norm * Float32(HEAD_DIM**-0.5)
     for element in cutlass.range_constexpr(CHANNELS_PER_LANE):
@@ -1643,7 +1729,6 @@ def _norm_unit(
     write_bf16: cutlass.Constexpr[bool],
     operand_stages: cutlass.Constexpr[int],
     head_stages: cutlass.Constexpr[int],
-    trace: Trace,
 ):
     """v helper: the gated RMSNorm + FP8 of unit number unit_count, whose 128 core outputs the compute warpgroup
     put in the head ring."""
@@ -1652,7 +1737,6 @@ def _norm_unit(
     cute.arch.mbarrier_wait(
         barriers.head_full + head_stage, (unit_count // head_stages) % 2
     )
-    _stamp(trace, lane == 0, 1, TRACE_NORM_START, unit_count)
     unit = operand_unit[operand_stage]
     slot = operand_slot[operand_stage]
     _gated_norm_fp8(
@@ -1664,13 +1748,12 @@ def _norm_unit(
         unit,
         lane,
         eps,
-        rcp_rn(Float32(scale)),
+        cute.math.rcp(Float32(scale)),
         slot > 0,
         write_bf16,
     )
     cute.arch.mbarrier_arrive(barriers.head_empty + head_stage)
     cute.arch.mbarrier_arrive(barriers.operand_empty + operand_stage)
-    _stamp(trace, lane == 0, 1, TRACE_NORM_END, unit_count)
 
 
 @cute.jit
@@ -1702,10 +1785,11 @@ def _v_helper_warp(
     input_stages: cutlass.Constexpr[int],
     operand_stages: cutlass.Constexpr[int],
     head_stages: cutlass.Constexpr[int],
-    trace: Trace,
+    ba_input: cutlass.Constexpr[bool],
 ):
     """v helper (warp 3), per unit: conv + SiLU of the head's v (lanes 0-15, 8 channels each), z, and the gates from
-    the BA partials into the operand ring; then the gated RMSNorm + FP8 of the previous unit."""
+    the BA partials (the ba-input kernel: from the token's row of ba in the input stage) into the operand ring; then
+    the gated RMSNorm + FP8 of the previous unit."""
     lane = cute.arch.lane_idx()
     # the parameters are loaded here and converted where they are used: a conversion here would wait for the cold
     # loads before the first unit's v conv
@@ -1737,7 +1821,6 @@ def _v_helper_warp(
             barriers.operand_empty + operand_stage,
             ((unit_count // operand_stages) % 2) ^ 1,
         )
-        _stamp(trace, lane == 0, 1, TRACE_CONV_START, unit_count)
         if lane < V_BLOCKS:
             conv_out = _conv_block(
                 input_qkv,
@@ -1782,15 +1865,19 @@ def _v_helper_warp(
             )
             head_A_log = upper_A_log if head_v >= WARP_THREADS else head_A_log
             head_dt_bias = upper_dt_bias if head_v >= WARP_THREADS else head_dt_bias
-        cute.arch.mbarrier_wait(barriers.ba_full + stage, input_parity)
-        b_sum = input_ba[stage, 0, 0]
-        a_sum = input_ba[stage, 0, 1]
-        for warp in cutlass.range_constexpr(1, BA_WARPS):
-            b_sum = b_sum + input_ba[stage, warp, 0]
-            a_sum = a_sum + input_ba[stage, warp, 1]
-        alpha, beta = _gates(
-            _bf16_round(a_sum), _bf16_round(b_sum), head_A_log, head_dt_bias
-        )
+        if cutlass.const_expr(ba_input):
+            a_value = Float32(input_ba[stage, num_heads_v + head_v])
+            b_value = Float32(input_ba[stage, head_v])
+        else:
+            cute.arch.mbarrier_wait(barriers.ba_full + stage, input_parity)
+            b_sum = input_ba[stage, 0, 0]
+            a_sum = input_ba[stage, 0, 1]
+            for warp in cutlass.range_constexpr(1, BA_WARPS):
+                b_sum = b_sum + input_ba[stage, warp, 0]
+                a_sum = a_sum + input_ba[stage, warp, 1]
+            a_value = _bf16_round(a_sum)
+            b_value = _bf16_round(b_sum)
+        alpha, beta = _gates(a_value, b_value, head_A_log, head_dt_bias)
         cute.arch.fence_proxy("async.shared", space="cta")
         cute.arch.mbarrier_arrive(barriers.input_written + stage)
         if lane == 0:
@@ -1799,7 +1886,6 @@ def _v_helper_warp(
             operand_unit[operand_stage] = unit
             operand_slot[operand_stage] = slot
         cute.arch.mbarrier_arrive(barriers.operand_full + operand_stage)
-        _stamp(trace, lane == 0, 1, TRACE_CONV_END, unit_count)
         if unit_count > 0:
             _norm_unit(
                 unit_count - 1,
@@ -1817,7 +1903,6 @@ def _v_helper_warp(
                 write_bf16,
                 operand_stages,
                 head_stages,
-                trace,
             )
         unit_count = unit_count + 1
         stage = unit_count % input_stages
@@ -1850,7 +1935,6 @@ def _v_helper_warp(
             write_bf16,
             operand_stages,
             head_stages,
-            trace,
         )
 
 
@@ -1876,7 +1960,7 @@ def _row_group_sum(partials):  # plain Python: the loops below unroll while trac
     returns the sum of held row 0."""
     sums = [
         partials[held_row][0] + partials[held_row][1]
-        for held_row in range(ROWS_PER_GROUP)
+        for held_row in range(len(partials))
     ]
     offset = ROW_GROUP_THREADS // 2
     # the partner at `offset` holds the rows with that permutation bit flipped
@@ -1894,12 +1978,12 @@ def _row_group_sum(partials):  # plain Python: the loops below unroll while trac
     return total
 
 
-def _new_tile_state():
-    """[held row][quad][4]: the 4 held rows of one head_dim_qk adjacent (packed FMAs pair held rows 0, 1 and 2, 3)."""
+def _new_tile_state(rows):
+    """[held row][quad][4]: the held rows of one head_dim_qk adjacent (packed FMAs pair held rows 0, 1 and 2, 3)."""
     return cute.make_rmem_tensor(
         cute.make_layout(
-            (ROWS_PER_GROUP, QUADS, QUAD_ELEMENTS),
-            stride=(1, QUAD_ELEMENTS * ROWS_PER_GROUP, ROWS_PER_GROUP),
+            (rows, QUADS, QUAD_ELEMENTS),
+            stride=(1, QUAD_ELEMENTS * rows, rows),
         ),
         Float32,
     )
@@ -1917,13 +2001,14 @@ def _gdn_tile_update(
     normalized_k,
     alpha,
     beta,
+    rows: cutlass.Constexpr[int],
 ):
     """The delta rule on one FP32 tile (64 head_dim_v rows), in place: state *= alpha; v_new = (v - state k) beta;
-    state += k v_new. Row group row_group owns rows 4 row_group + (row_permutation ^ held_row)."""
-    tile_rows = [ROWS_PER_GROUP * row_group + row_permutation]
-    for held_row in cutlass.range_constexpr(1, ROWS_PER_GROUP):
-        tile_rows.append(ROWS_PER_GROUP * row_group + (row_permutation ^ held_row))
-    for held_row in cutlass.range_constexpr(ROWS_PER_GROUP):
+    state += k v_new. Row group row_group owns rows `rows` row_group + (row_permutation ^ held_row)."""
+    tile_rows = [rows * row_group + row_permutation]
+    for held_row in cutlass.range_constexpr(1, rows):
+        tile_rows.append(rows * row_group + (row_permutation ^ held_row))
+    for held_row in cutlass.range_constexpr(rows):
         for quad in cutlass.range_constexpr(QUADS):
             loaded = cute.make_rmem_tensor(cute.make_layout(QUAD_ELEMENTS), Float32)
             cute.autovec_copy(
@@ -1936,10 +2021,10 @@ def _gdn_tile_update(
             )
             for element in cutlass.range_constexpr(QUAD_ELEMENTS):
                 state[held_row, quad, element] = loaded[element]
-    prediction = [[Float32(0.0)] * 2 for _ in range(ROWS_PER_GROUP)]
+    prediction = [[Float32(0.0)] * 2 for _ in range(rows)]
     for quad in cutlass.range_constexpr(QUADS):
         for element in cutlass.range_constexpr(QUAD_ELEMENTS):
-            for held_row in cutlass.range_constexpr(0, ROWS_PER_GROUP, 2):
+            for held_row in cutlass.range_constexpr(0, rows, 2):
                 (state[held_row, quad, element], state[held_row + 1, quad, element]) = (
                     cute.arch.fma_packed_f32x2(
                         src_a=(
@@ -1965,16 +2050,18 @@ def _gdn_tile_update(
                     ),
                 )
     prediction_0 = _row_group_sum(prediction)
-    head_row = tile_in_head * TILE_ROWS + ROWS_PER_GROUP * row_group + row_permutation
+    head_row = tile_in_head * TILE_ROWS + rows * row_group + row_permutation
     v_new_0 = (Float32(v_values[head_row]) - prediction_0) * beta
     v_new = [v_new_0]
-    for held_row in cutlass.range_constexpr(1, ROWS_PER_GROUP):
+    for held_row in cutlass.range_constexpr(1, rows):
         v_new.append(
-            cute.arch.shuffle_sync_bfly(v_new_0, offset=held_row << PERMUTATION_SHIFT)
+            cute.arch.shuffle_sync_bfly(
+                v_new_0, offset=held_row << permutation_shift(rows)
+            )
         )
     for quad in cutlass.range_constexpr(QUADS):
         for element in cutlass.range_constexpr(QUAD_ELEMENTS):
-            for held_row in cutlass.range_constexpr(0, ROWS_PER_GROUP, 2):
+            for held_row in cutlass.range_constexpr(0, rows, 2):
                 (state[held_row, quad, element], state[held_row + 1, quad, element]) = (
                     cute.arch.fma_packed_f32x2(
                         src_a=(
@@ -1988,7 +2075,7 @@ def _gdn_tile_update(
                         ),
                     )
                 )
-    for held_row in cutlass.range_constexpr(ROWS_PER_GROUP):
+    for held_row in cutlass.range_constexpr(rows):
         for quad in cutlass.range_constexpr(QUADS):
             stored = cute.make_rmem_tensor(cute.make_layout(QUAD_ELEMENTS), Float32)
             for element in cutlass.range_constexpr(QUAD_ELEMENTS):
@@ -2012,12 +2099,14 @@ def _gdn_tile_output(
     lane_in_group,
     row_permutation,
     normalized_q,
+    rows: cutlass.Constexpr[int],
 ):
-    """core = sum over head_dim_qk of state q for the thread's rows; even threads write held row 0's value (BF16)."""
-    partial = [[Float32(0.0)] * 2 for _ in range(ROWS_PER_GROUP)]
+    """core = sum over head_dim_qk of state q for the thread's rows; one thread per row writes held row 0's value
+    (BF16)."""
+    partial = [[Float32(0.0)] * 2 for _ in range(rows)]
     for quad in cutlass.range_constexpr(QUADS):
         for element in cutlass.range_constexpr(QUAD_ELEMENTS):
-            for held_row in cutlass.range_constexpr(0, ROWS_PER_GROUP, 2):
+            for held_row in cutlass.range_constexpr(0, rows, 2):
                 (partial[held_row][quad // 2], partial[held_row + 1][quad // 2]) = (
                     cute.arch.fma_packed_f32x2(
                         src_a=(
@@ -2035,8 +2124,8 @@ def _gdn_tile_output(
                     )
                 )
     core_0 = _row_group_sum(partial)
-    head_row = tile_in_head * TILE_ROWS + ROWS_PER_GROUP * row_group + row_permutation
-    if (lane_in_group & ((1 << PERMUTATION_SHIFT) - 1)) == 0:
+    head_row = tile_in_head * TILE_ROWS + rows * row_group + row_permutation
+    if (lane_in_group & ((1 << permutation_shift(rows)) - 1)) == 0:
         gdn_out[head_row] = BFloat16(core_0)
 
 
@@ -2057,18 +2146,19 @@ def _compute_warpgroup(
     qk_stages: cutlass.Constexpr[int],
     head_stages: cutlass.Constexpr[int],
     item_claims,
-    trace: Trace,
+    compute_warpgroups: cutlass.Constexpr[int],
 ):
-    """Compute warpgroup `warpgroup`: rows WARPGROUP_ROWS warpgroup .. of both tiles of every unit: the item's
-    normalized q / k from the q/k ring (one entry per item started in this CTA, see _qk_helper_warp), v and gates from
-    the operand ring, tile t from ring slot 2 unit + t, the rows' core outputs into the unit's head-ring stage."""
+    """Compute warpgroup `warpgroup` of compute_warpgroups: rows 64 / compute_warpgroups warpgroup .. of both tiles of
+    every unit: the item's normalized q / k from the q/k ring (one entry per item started in this CTA, see
+    _qk_helper_warp), v and gates from the operand ring, tile t from ring slot 2 unit + t, the rows' core outputs into
+    the unit's head-ring stage."""
     heads_per_qk = num_heads_v // NUM_HEADS_QK
     head_units = item_claims * heads_per_qk
-    stamper = thread_in_warpgroup == 0 and warpgroup == 0
-    # rows ROWS_PER_GROUP row_group ..
+    rows = rows_per_group(compute_warpgroups)
+    # rows `rows` row_group ..
     row_group = warpgroup * ROW_GROUPS + thread_in_warpgroup // ROW_GROUP_THREADS
     lane_in_group = thread_in_warpgroup % ROW_GROUP_THREADS
-    row_permutation = (lane_in_group >> PERMUTATION_SHIFT) & (ROWS_PER_GROUP - 1)
+    row_permutation = (lane_in_group >> permutation_shift(rows)) & (rows - 1)
     unit_count = Int32(0)
     item_count = Int32(-1)
     cute.arch.mbarrier_wait(barriers.operand_full, 0)
@@ -2091,12 +2181,10 @@ def _compute_warpgroup(
         for tile_in_head in cutlass.range_constexpr(TILES_PER_UNIT):
             tile_count = unit_count * TILES_PER_UNIT + tile_in_head
             state_stage = tile_count % state_stages
-            _stamp(trace, stamper, 0, TRACE_TILE_READY_WAIT, tile_count)
             cute.arch.mbarrier_wait(
                 barriers.state_full + state_stage, (tile_count // state_stages) % 2
             )
-            _stamp(trace, stamper, 0, TRACE_TILE_READY, tile_count)
-            state = _new_tile_state()
+            state = _new_tile_state(rows)
             _gdn_tile_update(
                 state_ring[state_stage, None, None],
                 operand_v[operand_stage, None],
@@ -2108,10 +2196,10 @@ def _compute_warpgroup(
                 normalized_k,
                 alpha,
                 beta,
+                rows,
             )
             cute.arch.fence_proxy("async.shared", space="cta")
             cute.arch.mbarrier_arrive(barriers.state_written + state_stage)
-            _stamp(trace, stamper, 0, TRACE_TILE_WRITTEN, tile_count)
             normalized_q = _load_quads(qk_ring[qk_stage, 0, None], lane_in_group)
             _gdn_tile_output(
                 state,
@@ -2121,8 +2209,8 @@ def _compute_warpgroup(
                 lane_in_group,
                 row_permutation,
                 normalized_q,
+                rows,
             )
-            _stamp(trace, stamper, 0, TRACE_TILE_DONE, tile_count)
         cute.arch.mbarrier_arrive(barriers.head_full + head_stage)
         cute.arch.mbarrier_arrive(barriers.operand_empty + operand_stage)
         if unit >= head_units or unit % heads_per_qk == heads_per_qk - 1:
@@ -2153,7 +2241,6 @@ def run_cutedsl_gdn(
     out: cute.Tensor,
     out_bf16: cute.Tensor,
     tickets: cute.Tensor,
-    trace_stamps: cute.Tensor,
     eps: Float32,
     num_tokens: Int32,
     item_claims: Int32,
@@ -2173,7 +2260,6 @@ def run_cutedsl_gdn(
     store_groups: cutlass.Constexpr[int],
     resident_ctas: cutlass.Constexpr[int],
     static_units: cutlass.Constexpr[int],
-    trace_enabled: cutlass.Constexpr[bool],
     stream: cuda.CUstream,
 ):
     cutedsl_gdn_kernel(
@@ -2192,7 +2278,6 @@ def run_cutedsl_gdn(
         out,
         out_bf16,
         tickets,
-        trace_stamps,
         eps,
         num_tokens,
         item_claims,
@@ -2211,12 +2296,91 @@ def run_cutedsl_gdn(
         store_groups,
         resident_ctas,
         static_units,
-        trace_enabled,
     ).launch(
         grid=(grid_ctas, 1, 1),
         block=(CTA_THREADS, 1, 1),
         stream=stream,
         max_number_threads=[CTA_THREADS, 1, 1],
+        min_blocks_per_mp=1,
+    )
+
+
+@cute.jit
+def run_cutedsl_gdn_ba_input(
+    qkv: cute.Tensor,
+    z: cute.Tensor,
+    ba: cute.Tensor,
+    conv_state: cute.Tensor,
+    conv_weight: cute.Tensor,
+    ssm_state: cute.Tensor,
+    indices: cute.Tensor,
+    A_log: cute.Tensor,
+    dt_bias: cute.Tensor,
+    norm_weight: cute.Tensor,
+    out_scale: cute.Tensor,
+    out: cute.Tensor,
+    out_bf16: cute.Tensor,
+    tickets: cute.Tensor,
+    eps: Float32,
+    num_tokens: Int32,
+    item_claims: Int32,
+    grid_ctas: Int32,
+    num_heads_v: cutlass.Constexpr[int],
+    conv_layout: cutlass.Constexpr[int],
+    conv_slot_stride: cutlass.Constexpr[int],
+    conv_tap_stride: cutlass.Constexpr[int],
+    state_slot_stride: cutlass.Constexpr[int],
+    write_bf16: cutlass.Constexpr[bool],
+    state_stages: cutlass.Constexpr[int],
+    input_stages: cutlass.Constexpr[int],
+    operand_stages: cutlass.Constexpr[int],
+    qk_stages: cutlass.Constexpr[int],
+    head_stages: cutlass.Constexpr[int],
+    store_groups: cutlass.Constexpr[int],
+    resident_ctas: cutlass.Constexpr[int],
+    static_units: cutlass.Constexpr[int],
+    compute_warpgroups: cutlass.Constexpr[int],
+    stream: cuda.CUstream,
+):
+    threads = cta_threads(True, compute_warpgroups)
+    cutedsl_gdn_ba_input_kernel(
+        qkv,
+        z,
+        ba,
+        conv_state,
+        conv_weight,
+        ssm_state,
+        indices,
+        A_log,
+        dt_bias,
+        norm_weight,
+        out_scale,
+        out,
+        out_bf16,
+        tickets,
+        eps,
+        num_tokens,
+        item_claims,
+        num_heads_v,
+        conv_layout,
+        conv_slot_stride,
+        conv_tap_stride,
+        state_slot_stride,
+        write_bf16,
+        state_stages,
+        input_stages,
+        operand_stages,
+        qk_stages,
+        head_stages,
+        store_groups,
+        resident_ctas,
+        static_units,
+        compute_warpgroups,
+    ).launch(
+        grid=(grid_ctas, 1, 1),
+        block=(threads, 1, 1),
+        stream=stream,
+        max_number_threads=[threads, 1, 1],
         min_blocks_per_mp=1,
     )
 
@@ -2235,6 +2399,9 @@ DEFAULT_STATIC_UNITS = 4  # static claims per resident CTA, the rest claimed thr
 # this many per SM; above it item claims (an item's R units in one CTA). With 148 SMs: 27B splits up to 4 rows, 35B
 # up to 6 rows (measured)
 DEFAULT_SPLIT_UNITS_PER_SM = 1.5
+# the ba-input kernel's compute warpgroups: one. Two (each on half the rows of every tile) were no faster at 27B and
+# 35B, 1-128 rows, and slower in 3 of 16 cells (+1.2 to +2.1 %); two running one tile each, slower in 7 (up to +7 %)
+DEFAULT_COMPUTE_WARPGROUPS = 1
 
 
 def item_claim_count(
@@ -2281,8 +2448,11 @@ def conv_layout_of(conv_state: torch.Tensor) -> Optional[int]:
 
 
 class CuteDslGdn:
-    """Host side of one geometry: compiles per binding (conv / state strides, parameter dtypes, BF16 output) and
-    launches on the current stream."""
+    """Host side of the BA-projection kernel for one geometry: compiles per binding (conv / state strides, parameter
+    dtypes, BF16 output) and launches on the current stream. ``compile`` and ``__call__`` take the block's operands in
+    the block's order, with b and a given as ``hidden, ba_weight``."""
+
+    launcher = staticmethod(run_cutedsl_gdn)
 
     def __init__(
         self,
@@ -2292,7 +2462,6 @@ class CuteDslGdn:
         d_model: int,
         config=None,
         static_units: Optional[int] = None,
-        trace: bool = False,
         split_units_per_sm: Optional[float] = None,
         tail_units: bool = True,
     ):
@@ -2317,10 +2486,6 @@ class CuteDslGdn:
         self._dummy_bf16 = None
         # q / k history tickets: 0 between launches (each launch takes exactly R per live (token, qk head))
         self.tickets = torch.zeros(TICKETS, dtype=torch.int32, device=device)
-        # trace builds: globaltimer stamps of the last launch (TRACE_* kinds), zeroed by the caller
-        self.trace = trace
-        trace_shape = (self.resident_ctas, *TRACE_SHAPE) if trace else (1, 1, 1, 1)
-        self.trace_stamps = torch.zeros(trace_shape, dtype=torch.int64, device=device)
 
     def item_claims(self, rows: int) -> int:
         return item_claim_count(
@@ -2342,12 +2507,22 @@ class CuteDslGdn:
             bool(write_bf16),
         )
 
+    def _ba_args(self, *ba_operands) -> tuple:
+        """The kernel arguments that carry b and a: here hidden and ba_weight."""
+        hidden, ba_weight = ba_operands
+        return (_flat(hidden), from_dlpack(ba_weight.reshape(-1), assumed_align=16))
+
+    def _leading_constexprs(self) -> tuple:
+        return (self.num_heads_v, self.d_model)
+
+    def _trailing_constexprs(self) -> tuple:
+        return ()
+
     def _args(
         self,
         qkv,
         z,
-        hidden,
-        ba_weight,
+        ba_operands,
         conv_state,
         conv_weight,
         ssm_state,
@@ -2375,8 +2550,7 @@ class CuteDslGdn:
         return (
             from_dlpack(qkv, assumed_align=16).mark_layout_dynamic(leading_dim=1),
             from_dlpack(z2, assumed_align=16).mark_layout_dynamic(leading_dim=1),
-            _flat(hidden),
-            from_dlpack(ba_weight.reshape(-1), assumed_align=16),
+            *self._ba_args(*ba_operands),
             _flat(conv_state),
             from_dlpack(conv_weight.reshape(-1), assumed_align=16),
             _flat(ssm_state),
@@ -2388,7 +2562,6 @@ class CuteDslGdn:
             out_view,
             _flat(out_bf16.reshape(-1)),
             from_dlpack(self.tickets, assumed_align=16),
-            from_dlpack(self.trace_stamps, assumed_align=16),
         )
 
     def _constexprs(self, conv_state, ssm_state, write_bf16):
@@ -2401,8 +2574,7 @@ class CuteDslGdn:
             )
         c = self.config
         return (
-            self.num_heads_v,
-            self.d_model,
+            *self._leading_constexprs(),
             layout,
             conv_state.stride(0),
             conv_state.stride(2),
@@ -2416,15 +2588,14 @@ class CuteDslGdn:
             c["store_groups"],
             self.resident_ctas,
             self.static_units,
-            self.trace,
+            *self._trailing_constexprs(),
         )
 
-    def compile(
+    def _compile(
         self,
         qkv,
         z,
-        hidden,
-        ba_weight,
+        ba_operands,
         conv_state,
         conv_weight,
         ssm_state,
@@ -2434,7 +2605,7 @@ class CuteDslGdn:
         norm_weight,
         out_scale,
         out,
-        out_bf16=None,
+        out_bf16,
     ):
         rows = qkv.shape[0]
         key = self.key(
@@ -2447,8 +2618,7 @@ class CuteDslGdn:
         args = self._args(
             qkv,
             z,
-            hidden,
-            ba_weight,
+            ba_operands,
             conv_state,
             conv_weight,
             ssm_state,
@@ -2462,7 +2632,7 @@ class CuteDslGdn:
         )
         stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
         self.compiled[key] = cute.compile(
-            run_cutedsl_gdn,
+            self.launcher,
             *args,
             Float32(self.eps),
             Int32(rows),
@@ -2472,12 +2642,11 @@ class CuteDslGdn:
             stream,
         )
 
-    def __call__(
+    def _launch(
         self,
         qkv,
         z,
-        hidden,
-        ba_weight,
+        ba_operands,
         conv_state,
         conv_weight,
         ssm_state,
@@ -2487,7 +2656,7 @@ class CuteDslGdn:
         norm_weight,
         out_scale,
         out,
-        out_bf16=None,
+        out_bf16,
     ):
         rows = qkv.shape[0]
         assert rows <= MAX_TOKENS
@@ -2508,8 +2677,7 @@ class CuteDslGdn:
         args = self._args(
             qkv,
             z,
-            hidden,
-            ba_weight,
+            ba_operands,
             conv_state,
             conv_weight,
             ssm_state,
@@ -2529,4 +2697,180 @@ class CuteDslGdn:
             Int32(item_claims),
             Int32(grid_ctas(num_claims, self.resident_ctas, self.static_units)),
             stream,
+        )
+
+    def compile(
+        self,
+        qkv,
+        z,
+        hidden,
+        ba_weight,
+        conv_state,
+        conv_weight,
+        ssm_state,
+        indices,
+        A_log,
+        dt_bias,
+        norm_weight,
+        out_scale,
+        out,
+        out_bf16=None,
+    ):
+        self._compile(
+            qkv,
+            z,
+            (hidden, ba_weight),
+            conv_state,
+            conv_weight,
+            ssm_state,
+            indices,
+            A_log,
+            dt_bias,
+            norm_weight,
+            out_scale,
+            out,
+            out_bf16,
+        )
+
+    def __call__(
+        self,
+        qkv,
+        z,
+        hidden,
+        ba_weight,
+        conv_state,
+        conv_weight,
+        ssm_state,
+        indices,
+        A_log,
+        dt_bias,
+        norm_weight,
+        out_scale,
+        out,
+        out_bf16=None,
+    ):
+        self._launch(
+            qkv,
+            z,
+            (hidden, ba_weight),
+            conv_state,
+            conv_weight,
+            ssm_state,
+            indices,
+            A_log,
+            dt_bias,
+            norm_weight,
+            out_scale,
+            out,
+            out_bf16,
+        )
+
+
+class CuteDslGdnBaInput(CuteDslGdn):
+    """Host side of the ba-input kernel: as :class:`CuteDslGdn`, with b and a given as one ``ba`` tensor
+    ``[rows, 2 num_heads_v]`` BF16 (columns contiguous, 16-byte-multiple row stride) in place of ``hidden, ba_weight``;
+    ``compute_warpgroups``: 1 or 2 (default DEFAULT_COMPUTE_WARPGROUPS)."""
+
+    launcher = staticmethod(run_cutedsl_gdn_ba_input)
+
+    def __init__(
+        self,
+        device: torch.device,
+        eps: float,
+        num_heads_v: int,
+        compute_warpgroups: Optional[int] = None,
+        config=None,
+        static_units: Optional[int] = None,
+        split_units_per_sm: Optional[float] = None,
+        tail_units: bool = True,
+    ):
+        super().__init__(
+            device,
+            eps,
+            num_heads_v,
+            0,
+            config,
+            static_units,
+            split_units_per_sm,
+            tail_units,
+        )
+        self.compute_warpgroups = (
+            DEFAULT_COMPUTE_WARPGROUPS
+            if compute_warpgroups is None
+            else compute_warpgroups
+        )
+        assert self.compute_warpgroups in (1, 2)
+
+    def _ba_args(self, *ba_operands) -> tuple:
+        (ba,) = ba_operands
+        return (from_dlpack(ba, assumed_align=16).mark_layout_dynamic(leading_dim=1),)
+
+    def _leading_constexprs(self) -> tuple:
+        return (self.num_heads_v,)
+
+    def _trailing_constexprs(self) -> tuple:
+        return (self.compute_warpgroups,)
+
+    def compile(  # type: ignore[override]
+        self,
+        qkv,
+        z,
+        ba,
+        conv_state,
+        conv_weight,
+        ssm_state,
+        indices,
+        A_log,
+        dt_bias,
+        norm_weight,
+        out_scale,
+        out,
+        out_bf16=None,
+    ):
+        self._compile(
+            qkv,
+            z,
+            (ba,),
+            conv_state,
+            conv_weight,
+            ssm_state,
+            indices,
+            A_log,
+            dt_bias,
+            norm_weight,
+            out_scale,
+            out,
+            out_bf16,
+        )
+
+    def __call__(  # type: ignore[override]
+        self,
+        qkv,
+        z,
+        ba,
+        conv_state,
+        conv_weight,
+        ssm_state,
+        indices,
+        A_log,
+        dt_bias,
+        norm_weight,
+        out_scale,
+        out,
+        out_bf16=None,
+    ):
+        self._launch(
+            qkv,
+            z,
+            (ba,),
+            conv_state,
+            conv_weight,
+            ssm_state,
+            indices,
+            A_log,
+            dt_bias,
+            norm_weight,
+            out_scale,
+            out,
+            out_bf16,
         )

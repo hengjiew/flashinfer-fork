@@ -12,6 +12,9 @@ serving chain the block replaces lives in the serving framework.
     python benchmarks/bench_qwen_3_5_gdn_block.py --backends frost
     python benchmarks/bench_qwen_3_5_gdn_block.py --register my_pkg.gdn_backend --backends frost mine
     python benchmarks/bench_qwen_3_5_gdn_block.py --geometry 35b --backends cutedsl --verify-requests
+    python benchmarks/bench_qwen_3_5_gdn_block.py --backends cutedsl --ba-input --verify-requests
+
+``--ba-input``: the calls pass b and a precomputed (``ba``, ``[rows, 2 Hv]``) instead of ``hidden`` and ``ba_weight``.
 """
 
 import argparse
@@ -48,7 +51,7 @@ GEOMETRIES = {
 }
 
 
-def make_inputs(g, form, requests, tokens, device):
+def make_inputs(g, form, requests, tokens, device, ba_input=False):
     hv, hk, dk, dv, k = (
         g.num_v_heads,
         g.num_k_heads,
@@ -78,6 +81,9 @@ def make_inputs(g, form, requests, tokens, device):
         conv_weight=(torch.randn(c, k, device=device) * 0.3).bfloat16(),
         out=torch.empty(rows, hv, dv, dtype=torch.float8_e4m3fn, device=device),
     )
+    if ba_input:
+        del x["hidden"], x["ba_weight"]
+        x["ba"] = (torch.randn(rows, 2 * hv, device=device) * 0.5).bfloat16()
     if form == "verify":
         x["cu_seqlens"] = torch.arange(
             0, rows + 1, tokens, device=device, dtype=torch.int32
@@ -88,23 +94,35 @@ def make_inputs(g, form, requests, tokens, device):
     return x
 
 
-def touched_bytes(g, rows):
+def touched_bytes(g, rows, ba_input=False):
     c = 2 * g.num_k_heads * g.head_k_dim + g.num_v_heads * g.head_v_dim
     state = 2 * rows * g.num_v_heads * g.head_v_dim * g.head_k_dim * 4
-    weights = 2 * g.num_v_heads * g.d_model * 2 + c * g.conv_kernel * 2
-    activations = rows * (c + g.num_v_heads * g.head_v_dim + g.d_model) * 2
+    ba_width = 2 * g.num_v_heads if ba_input else g.d_model
+    weights = (
+        0 if ba_input else 2 * g.num_v_heads * g.d_model * 2
+    ) + c * g.conv_kernel * 2
+    activations = rows * (c + g.num_v_heads * g.head_v_dim + ba_width) * 2
     return state + weights + activations + rows * c * g.conv_kernel * 2
 
 
-def time_plan(plan, g, form, requests, tokens, device, props):
+def time_plan(plan, g, form, requests, tokens, device, props, ba_input=False):
     # Cold L2 by rotating whole input sets inside the graph: the utility's
     # clone-based rotation would make the strided qkv / z views contiguous, a
     # different binding than serving passes.
     n_sets = min(
         64,
-        max(4, -(-3 * props.L2_cache_size // touched_bytes(g, requests * tokens))),
+        max(
+            4,
+            -(
+                -3
+                * props.L2_cache_size
+                // touched_bytes(g, requests * tokens, ba_input)
+            ),
+        ),
     )
-    sets = [make_inputs(g, form, requests, tokens, device) for _ in range(n_sets)]
+    sets = [
+        make_inputs(g, form, requests, tokens, device, ba_input) for _ in range(n_sets)
+    ]
     for x in sets:
         plan.run(**x)
     rotation = itertools.cycle(sets)
@@ -125,6 +143,7 @@ def main():
     p.add_argument("--decode-rows", nargs="*", type=int, default=[1, 2, 4, 8, 16])
     p.add_argument("--verify-requests", nargs="*", type=int, default=[1, 2, 4])
     p.add_argument("--verify-tokens", type=int, default=6)
+    p.add_argument("--ba-input", action="store_true")
     args = p.parse_args()
     for m in args.register:
         importlib.import_module(m)
@@ -152,6 +171,7 @@ def main():
                 backend,
                 requests=requests,
                 tokens_per_request=tokens,
+                ba_input=args.ba_input,
             )
             if sup.served:
                 plans[backend] = prepare_qwen_3_5_gdn_block(
@@ -161,6 +181,7 @@ def main():
                     requests=requests,
                     tokens_per_request=tokens,
                     backend=backend,
+                    ba_input=args.ba_input,
                 )
         # The second pass runs the backends in reverse order, so clock or
         # thermal drift does not favor the one that runs first.
@@ -168,7 +189,14 @@ def main():
         for order in (list(plans), list(plans)[::-1]):
             for backend in order:
                 times[backend] += time_plan(
-                    plans[backend], geometry, form, requests, tokens, device, props
+                    plans[backend],
+                    geometry,
+                    form,
+                    requests,
+                    tokens,
+                    device,
+                    props,
+                    args.ba_input,
                 )
         cells = [
             f"{statistics.median(times[b]) * 1e3:>9.2f} us"

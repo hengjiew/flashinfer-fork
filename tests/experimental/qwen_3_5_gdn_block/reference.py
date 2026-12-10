@@ -215,6 +215,12 @@ def _gdn_token(h, q, k, v, b, a, A_log, dt_bias, heads_per_k):
     return h, (h * q[:, None, :]).sum(-1)
 
 
+def ba_projection(case: Case) -> torch.Tensor:
+    """The BA projection ``[rows, 2 Hv]`` BF16 (b, then a): the ``ba`` a caller passes when b and a come
+    precomputed."""
+    return (case.hidden.double() @ case.ba_weight.double().T).float().bfloat16()
+
+
 def reference(case: Case, form: str):
     """The fused chain on ``case``: ``(out_bf16, out_fp8, ssm_state, conv_state, live_rows)`` after one step."""
     hv, dv, dk = case.ssm_state.shape[1:]
@@ -227,7 +233,7 @@ def reference(case: Case, form: str):
     live = torch.zeros(rows, dtype=torch.bool, device=dev)
     ssm = case.ssm_state.clone()
     conv = case.conv_state.clone()
-    ba = (case.hidden.double() @ case.ba_weight.double().T).float().bfloat16().double()
+    ba = ba_projection(case).double()
     A_log, dt_bias = case.A_log.double(), case.dt_bias.double()
     w = case.norm_weight.double()
     z = case.z.double()

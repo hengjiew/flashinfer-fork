@@ -1,9 +1,10 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The cutedsl runner: a plan's checked inputs bound to ``gdn.CuteDslGdn``.
+"""The cutedsl runner: a plan's checked inputs bound to ``gdn.CuteDslGdn`` (the BA-projection kernel) or, for a
+``ba_input`` plan, ``gdn.CuteDslGdnBaInput`` (b and a precomputed).
 
-``CuteDslGdn`` compiles per binding (conv / SSM pool strides, parameter dtypes, whether a BF16 output is written) and
-launches with the row count as a runtime value; plans of one device, epsilon and geometry share one instance and its
+Both compile per binding (conv / SSM pool strides, parameter dtypes, whether a BF16 output is written) and launch with
+the row count as a runtime value; plans of one device, epsilon, geometry and input form share one instance and its
 compiled kernels.
 """
 
@@ -23,6 +24,7 @@ from .gdn import (
     CONV_WIDTH,
     BA_STEP_ELEMENTS,
     CuteDslGdn,
+    CuteDslGdnBaInput,
 )
 
 _KERNELS: Dict[tuple, CuteDslGdn] = {}
@@ -31,12 +33,20 @@ _KERNELS_LOCK = threading.Lock()
 
 def _kernel(spec: Qwen35GdnPlanSpec) -> CuteDslGdn:
     g = spec.geometry
-    key = (spec.device, g.norm_eps, g.num_v_heads, g.d_model)
+    if spec.ba_input:
+        key: tuple = (spec.device, g.norm_eps, g.num_v_heads, "ba_input")
+    else:
+        key = (spec.device, g.norm_eps, g.num_v_heads, g.d_model)
     with _KERNELS_LOCK:
         if key not in _KERNELS:
-            _KERNELS[key] = CuteDslGdn(
-                spec.device, g.norm_eps, g.num_v_heads, g.d_model
-            )
+            if spec.ba_input:
+                _KERNELS[key] = CuteDslGdnBaInput(
+                    spec.device, g.norm_eps, g.num_v_heads
+                )
+            else:
+                _KERNELS[key] = CuteDslGdn(
+                    spec.device, g.norm_eps, g.num_v_heads, g.d_model
+                )
         return _KERNELS[key]
 
 
@@ -45,13 +55,12 @@ class CuteDslDecodeRunner:
         self.spec = spec
         self.kernel = _kernel(spec)
 
-    @staticmethod
-    def _args(x: Qwen35GdnInputs) -> tuple:
+    def _args(self, x: Qwen35GdnInputs) -> tuple:
+        ba_operands = (x.ba,) if self.spec.ba_input else (x.hidden, x.ba_weight)
         return (
             x.qkv,
             x.z,
-            x.hidden,
-            x.ba_weight,
+            *ba_operands,
             x.conv_state,
             x.conv_weight,
             x.ssm_state,
